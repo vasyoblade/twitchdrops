@@ -38,7 +38,7 @@ jobs:
           set -euo pipefail
           tag="$GITHUB_REF_NAME"
           files=()
-          for file in Drops.exe Drops-macOS-universal.dmg Drops-macOS-universal.zip; do
+          for file in Drops-Setup.exe Drops.exe Drops-macOS-universal.dmg Drops-macOS-universal.zip; do
             test -s "$file"
             sha256sum "$file" | cmp - "$file.sha256"
             files+=("$file" "$file.sha256")
@@ -46,12 +46,12 @@ jobs:
 
           url="$GITHUB_SERVER_URL/$GH_REPO/releases/download/$tag"
           cat > notes.md <<EOF
-          **[Скачать для Windows x64]($url/Drops.exe)** · **[Скачать для Mac]($url/Drops-macOS-universal.dmg)**
+          **[Скачать для Windows x64]($url/Drops-Setup.exe)** · **[Скачать для Mac]($url/Drops-macOS-universal.dmg)**
 
-          - **Windows** — запустите Drops.exe. Установка не требуется.
+          - **Windows** — откройте Drops-Setup.exe. Права администратора не нужны. Drops.exe работает без установки и нужен для обновления из приложения.
           - **Mac с Apple Silicon или Intel** — откройте DMG и перетащите Drops в «Программы». ZIP нужен для обновления из приложения.
 
-          У EXE нет подписи издателя. Приложение для Mac подписано локально, без нотарификации Apple.
+          У файлов для Windows нет подписи издателя. Приложение для Mac подписано локально, без нотарификации Apple.
           EOF
 
           if draft=$(gh release view "$tag" --json isDraft --jq '.isDraft'); then

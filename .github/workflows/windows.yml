@@ -67,6 +67,20 @@ jobs:
           $env:DROPS_VERIFY_EXE = (Resolve-Path dist/Drops.exe).Path
           cargo +stable test --release --locked --target x86_64-pc-windows-msvc install::tests::update_running_exe_and_restart -- --ignored --exact
 
+      - name: Build and verify Drops-Setup.exe
+        if: github.event_name != 'pull_request'
+        shell: pwsh
+        run: |
+          iscc /Qp scripts/windows-setup.iss
+          if ($LASTEXITCODE -ne 0) { throw "Installer build failed" }
+          $file = Get-Item dist/Drops-Setup.exe
+          $env:DROPS_VERIFY_EXE = (Resolve-Path dist/Drops.exe).Path
+          $env:DROPS_VERIFY_SETUP = $file.FullName
+          cargo +stable test --release --locked --target x86_64-pc-windows-msvc install::tests::setup_installs_repairs_and_uninstalls -- --ignored --exact
+          if ($LASTEXITCODE -ne 0) { throw "Installer check failed" }
+          $hash = (Get-FileHash -Algorithm SHA256 $file.FullName).Hash.ToLowerInvariant()
+          Set-Content -Path dist/Drops-Setup.exe.sha256 -Value "$hash  Drops-Setup.exe`n" -NoNewline -Encoding ascii
+
       - name: Stage Windows release assets
         if: github.ref_type == 'tag'
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0

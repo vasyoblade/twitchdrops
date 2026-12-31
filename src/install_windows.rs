@@ -81,7 +81,9 @@ impl Staging {
             .context("Не удалось подготовить обновление")?;
         let id = format!("{:032x}", u128::from_le_bytes(nonce));
         let path = exe.with_file_name(format!(".drops-update-{id}"));
-        fs::create_dir(&path).context("Нет прав на запись рядом с Drops.exe. Перенесите приложение в свою папку и откройте снова.")?;
+        fs::create_dir(&path).context(
+            "Нет прав на запись рядом с Drops.exe. Установите Drops заново через установщик.",
+        )?;
         Ok(Self { path, id })
     }
 }
@@ -365,6 +367,85 @@ mod tests {
         }
         let _ = fs::remove_file(output);
         let _ = fs::remove_file(exe);
+        Ok(())
+    }
+
+    // Installs into the real profile, so it is meant for a disposable machine.
+    #[test]
+    #[ignore = "GitHub Actions supplies the packaged Drops-Setup.exe"]
+    fn setup_installs_repairs_and_uninstalls() -> Result<()> {
+        const ENTRY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Uninstall\{EB0B0521-BD35-4AB2-97E7-3C4E5121231E}_is1";
+        let path = |name| {
+            env::var_os(name)
+                .map(PathBuf::from)
+                .with_context(|| format!("Missing {name}"))
+        };
+        let (setup, release) = (path("DROPS_VERIFY_SETUP")?, path("DROPS_VERIFY_EXE")?);
+        let data = crate::default_dir()?;
+        let dir = path("LOCALAPPDATA")?.join(r"Programs\Drops");
+        let shortcut = path("APPDATA")?.join(r"Microsoft\Windows\Start Menu\Programs\Drops.lnk");
+        let (exe, uninstall) = (dir.join("Drops.exe"), dir.join("unins000.exe"));
+        let run = |program: &Path| {
+            Command::new(program)
+                .args(["/VERYSILENT", "/SUPPRESSMSGBOXES"])
+                .status()
+                .map(|s| s.success())
+        };
+        let listed = || {
+            Command::new("reg")
+                .args(["query", ENTRY])
+                .output()
+                .map(|o| o.status.success())
+        };
+        ensure!(!dir.exists(), "Drops is already installed here");
+
+        let open = crate::api::lock(&data)?;
+        assert!(!run(&setup)? && !dir.exists(), "Ignored an open Drops");
+        drop(open);
+        assert!(run(&setup)?, "Installation failed");
+        assert_eq!(sha256(&exe)?, sha256(&release)?);
+        assert!(shortcut.is_file() && listed()?);
+
+        // A damaged copy of the same version is repaired.
+        let mut newer = fs::read(&exe)?;
+        fs::write(&exe, [&newer[..], b"damaged"].concat())?;
+        assert!(run(&setup)?, "Repair failed");
+        assert_eq!(sha256(&exe)?, sha256(&release)?);
+
+        // An old installer keeps what the app has updated itself to. The file
+        // version follows the signature and the version of VS_FIXEDFILEINFO.
+        let info = newer
+            .windows(4)
+            .rposition(|bytes| bytes == 0xfeef_04bd_u32.to_le_bytes())
+            .context("Missing version information")?;
+        newer[info + 8..info + 12].copy_from_slice(&(99_u32 << 16).to_le_bytes());
+        fs::write(&exe, &newer)?;
+        assert!(run(&setup)?, "Installation over a newer version failed");
+        assert!(fs::read(&exe)? == newer, "Replaced a newer version");
+
+        // An interrupted update leaves its folder next to the app.
+        let stage = dir.join(".drops-update-interrupted");
+        fs::create_dir(&stage)?;
+        fs::write(stage.join(PREVIOUS), b"old")?;
+        let open = crate::api::lock(&data)?;
+        assert!(!run(&uninstall)? && exe.exists(), "Ignored an open Drops");
+        drop(open);
+        assert!(run(&uninstall)?, "Removal failed");
+        // The uninstaller cannot delete its own EXE until that process has exited.
+        let start = Instant::now();
+        while dir.exists() || shortcut.exists() || listed()? {
+            ensure!(
+                start.elapsed() < Duration::from_secs(30),
+                "Left after removal: {:?}",
+                fs::read_dir(&dir)
+                    .map(|files| files.flatten().map(|f| f.path()).collect::<Vec<_>>())
+            );
+            thread::sleep(Duration::from_millis(100));
+        }
+        assert!(
+            data.join("session.lock").is_file(),
+            "Removed the user's data"
+        );
         Ok(())
     }
 }

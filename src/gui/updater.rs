@@ -104,8 +104,8 @@ fn install_recovery(ui: &mut Ui, saved: Option<&Path>) {
         }
     }
     ui.hyperlink_to(
-        "Скачать Drops.exe",
-        "https://github.com/vasyoblade/twitchdrops/releases/latest/download/Drops.exe",
+        "Скачать установщик",
+        "https://github.com/vasyoblade/twitchdrops/releases/latest/download/Drops-Setup.exe",
     );
 }
 
@@ -569,7 +569,7 @@ mod tests {
         assert!(labels.iter().any(|s| s == "Релиз недоступен"));
         assert!(labels.iter().any(|s| s == "Повторить проверку"));
         assert!(!labels.iter().any(|s| s.contains("последняя версия")));
-        assert!(!labels.iter().any(|s| s.contains("Скачать Drops.exe")));
+        assert!(!labels.iter().any(|s| s == "Скачать установщик"));
         frame(&ctx, &mut updater, 11.);
         assert!(!updater.open);
     }
@@ -591,7 +591,7 @@ mod tests {
             };
             frame(&ctx, &mut updater, 0.);
             let labels = frame(&ctx, &mut updater, 12.);
-            assert!(labels.iter().any(|s| s.contains("Скачать Drops.exe")));
+            assert!(labels.iter().any(|s| s == "Скачать установщик"));
             assert_eq!(
                 labels.iter().any(|s| s == "Показать в папке"),
                 updater.saved.is_some()
