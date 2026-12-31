@@ -7,11 +7,11 @@ use std::{
 };
 
 use eframe::egui::{
-    Align2, Area, Button, Color32, Context, CursorIcon, FontId, Frame, Order, Rect, Response,
-    Sense, Shadow, Stroke, Ui, Vec2, ViewportCommand, WidgetInfo, WidgetType, vec2,
+    Align, Align2, Area, Button, Color32, Context, CursorIcon, FontId, Frame, Layout, Order, Rect,
+    Response, Sense, Shadow, Stroke, Ui, Vec2, ViewportCommand, WidgetInfo, WidgetType, vec2,
 };
 
-use super::{BORDER, CORAL, GREEN, LILAC, MUTED, PANEL, VIOLET, WHITE, text};
+use super::{BORDER, CORAL, GREEN, LILAC, MUTED, PANEL, VERSION_LABEL, VIOLET, WHITE, text};
 use crate::{
     install,
     updates::{self, Release},
@@ -50,28 +50,64 @@ enum Event {
 }
 
 impl Updater {
-    pub fn button(&mut self, ui: &mut Ui) {
-        let (label, busy, fraction) = match &self.state {
-            State::Checking if self.open => ("Проверяю обновления…".into(), true, None),
-            State::Available(release) => (format!("Обновить до {}", release.version), false, None),
-            State::Downloading { done: 0, .. } => ("Начинаю загрузку…".into(), true, None),
-            State::Downloading { done, total } => (
+    pub fn footer(&mut self, ui: &mut Ui) {
+        let (label, hint, busy, fraction) = match &self.state {
+            State::Checking if self.open => (
+                "Проверка".into(),
+                "Проверяю наличие обновлений…".into(),
+                true,
+                None,
+            ),
+            State::Available(release) => (
+                "Обновить".into(),
                 format!(
-                    "{}% · {:.1} из {:.1} МиБ",
-                    done * 100 / total,
-                    mib(*done),
-                    mib(*total)
+                    "Обновить до {} · {:.1} МиБ. После перезапуска включите фарм вручную.",
+                    release.version,
+                    mib(release.bytes)
                 ),
+                false,
+                None,
+            ),
+            State::Downloading { done: 0, .. } => {
+                ("Загрузка".into(), "Начинаю загрузку…".into(), true, None)
+            }
+            State::Downloading { done, total } => (
+                format!("{}%", done * 100 / total),
+                format!("Скачано {:.1} из {:.1} МиБ", mib(*done), mib(*total)),
                 true,
                 Some(*done as f32 / *total as f32),
             ),
-            State::Verifying => ("100% · Проверяю архив…".into(), true, Some(1.)),
-            State::Installing(_) => ("Устанавливаю…".into(), true, None),
-            State::Restarting => ("Перезапускаю…".into(), true, None),
-            _ => ("Проверить наличие обновлений".into(), false, None),
+            State::Verifying => ("100%".into(), "Проверяю архив…".into(), true, Some(1.)),
+            State::Installing(_) => (
+                "Установка".into(),
+                "Устанавливаю обновление…".into(),
+                true,
+                None,
+            ),
+            State::Restarting => (
+                "Перезапуск".into(),
+                "Перезапускаю Drops…".into(),
+                true,
+                None,
+            ),
+            _ => (
+                "Проверить".into(),
+                "Проверить наличие обновлений".into(),
+                false,
+                None,
+            ),
         };
         let available = matches!(self.state, State::Available(_));
-        let response = update_button(ui, &label, busy, fraction, available);
+        let response = ui
+            .allocate_ui_with_layout(
+                vec2(ui.available_width(), 32.),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.label(text(VERSION_LABEL, 13., MUTED));
+                    update_button(ui, &label, busy, fraction, available).on_hover_text(hint)
+                },
+            )
+            .inner;
         if response.clicked() && !busy {
             self.open = true;
             let release = match &self.state {
@@ -80,12 +116,6 @@ impl Updater {
             };
             self.start(ui.ctx(), release);
             ui.ctx().request_repaint();
-        }
-        if let State::Available(release) = &self.state {
-            response.on_hover_text(format!(
-                "Скачать {:.1} МиБ, установить и перезапустить Drops. После перезапуска включите фарм вручную.",
-                mib(release.bytes)
-            ));
         }
     }
 
@@ -298,7 +328,7 @@ fn update_button(
     available: bool,
 ) -> Response {
     let sense = if busy { Sense::hover() } else { Sense::click() };
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), sense);
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), sense);
     let kind = if busy {
         WidgetType::ProgressIndicator
     } else {
@@ -311,31 +341,51 @@ fn update_button(
     let fill = if available {
         VIOLET
     } else if hover {
-        BORDER
+        BORDER.lerp_to_gamma(VIOLET, 0.25)
     } else {
         PANEL.lerp_to_gamma(BORDER, 0.55)
     };
-    let pill = Rect::from_min_size(rect.min, vec2(rect.width() * (1. - t) + 34. * t, 34.));
-    painter.rect_filled(pill, 17, fill.gamma_multiply(1. - t));
+    let center = rect.right_center() - vec2(16., 0.);
+    let width = rect.width() * (1. - t) + 32. * t;
+    let pill = Rect::from_min_size(rect.right_top() - vec2(width, 0.), vec2(width, 32.));
+    painter.rect_filled(pill, 16, fill.gamma_multiply(1. - t));
     if !busy {
-        let fg = if available || hover { WHITE } else { LILAC };
-        painter.text(
-            rect.center(),
+        let fg = if available || hover { WHITE } else { LILAC }.gamma_multiply(1. - t);
+        let bounds = painter.text(
+            rect.center() + vec2(10., 0.),
             Align2::CENTER_CENTER,
             label,
-            FontId::proportional(12.5),
-            fg.gamma_multiply(1. - t),
+            FontId::proportional(13.),
+            fg,
         );
+        let icon = bounds.left_center() - vec2(13., 0.);
+        let stroke = Stroke::new(1.6_f32, fg);
+        if available {
+            painter.line_segment([icon - vec2(0., 6.), icon + vec2(0., 3.)], stroke);
+            painter.line(
+                vec![
+                    icon - vec2(4., 1.),
+                    icon + vec2(0., 3.),
+                    icon + vec2(4., -1.),
+                ],
+                stroke,
+            );
+            painter.line_segment([icon + vec2(-6., 6.), icon + vec2(6., 6.)], stroke);
+        } else {
+            let arc = |i: i32| icon + Vec2::angled(0.26 + 5.42 * i as f32 / 28.) * 5.8;
+            let tip = arc(28);
+            painter.line((0..=28).map(arc).collect(), stroke);
+            painter.line(vec![tip - vec2(4., 0.), tip, tip - vec2(0., 4.)], stroke);
+        }
         return response.on_hover_cursor(CursorIcon::PointingHand);
     }
 
-    let center = rect.left_center() + vec2(17., 0.);
-    let radius = 13.;
-    let stroke = Stroke::new(2.3_f32, LILAC.gamma_multiply(t));
+    let radius = 11.;
+    let stroke = Stroke::new(2.0_f32, LILAC.gamma_multiply(t));
     painter.circle_stroke(
         center,
         radius,
-        Stroke::new(2.3_f32, BORDER.gamma_multiply(t)),
+        Stroke::new(2.0_f32, BORDER.gamma_multiply(t)),
     );
     let (start, sweep) = if let Some(fraction) = fraction {
         (-FRAC_PI_2, TAU * fraction.clamp(0., 1.))
@@ -349,8 +399,8 @@ fn update_button(
         .collect();
     painter.line(arc, stroke);
     painter.text(
-        center + vec2(25., 0.),
-        Align2::LEFT_CENTER,
+        center - vec2(20., 0.),
+        Align2::RIGHT_CENTER,
         label,
         FontId::proportional(13.),
         WHITE.gamma_multiply(t),
@@ -383,10 +433,10 @@ mod tests {
     use eframe::egui::{CentralPanel, Pos2, RawInput, Shape};
 
     #[test]
-    fn sidebar_spinner_rotates_then_shows_download_fraction_without_a_toast() {
-        let ctx = Context::default();
-        super::super::configure(&ctx);
-        let render = |state, time| {
+    fn footer_fits_version_and_action_or_progress_on_one_sidebar_row() {
+        let render = |state, time, label: &str| {
+            let ctx = Context::default();
+            super::super::configure(&ctx);
             let mut updater = Updater {
                 state,
                 open: true,
@@ -400,40 +450,58 @@ mod tests {
             let output = ctx.run(input, |ctx| {
                 CentralPanel::default()
                     .frame(Frame::NONE)
-                    .show(ctx, |ui| updater.button(ui));
-                updater.show(ctx);
+                    .show(ctx, |ui| updater.footer(ui));
+                // The idle state would start a network check in show().
+                if !matches!(updater.state, State::Idle) {
+                    updater.show(ctx);
+                }
             });
-            let mut label = String::new();
+            let mut version = None;
+            let mut action = None;
             let mut arc = Vec::new();
             for s in output.shapes {
                 match s.shape {
                     Shape::Path(path) => arc = path.points,
                     Shape::Text(t) => {
-                        assert!(t.visual_bounding_rect().right() <= 214.);
-                        label = t.galley.text().to_owned();
+                        let bounds = t.visual_bounding_rect();
+                        if t.galley.text() == concat!("Версия ", env!("CARGO_PKG_VERSION")) {
+                            version = Some(bounds);
+                        } else {
+                            assert_eq!(t.galley.text(), label);
+                            action = Some(bounds);
+                        }
                     }
                     _ => {}
                 }
             }
+            let version = version.expect("missing version");
+            let action = action.expect("missing action");
+            assert!(version.left() >= -1. && action.right() <= 215.);
+            assert!(version.right() < action.left());
+            assert!((version.center().y - action.center().y).abs() < 4.);
+            assert!(
+                arc.iter()
+                    .all(|p| p.x > version.right() && p.x <= 214. && !action.contains(*p))
+            );
             assert!(updater.shown_at.is_none());
-            (label, arc)
+            arc
         };
-        let (_, start) = render(State::Checking, 0.);
-        let (_, later) = render(State::Checking, 0.25);
+        render(State::Idle, 0., "Проверить");
+        let start = render(State::Checking, 0., "Проверка");
+        let later = render(State::Checking, 0.25, "Проверка");
         assert_ne!(start[0], later[0]);
-        let (label, arc) = render(
+        let arc = render(
             State::Downloading {
                 done: 1024,
                 total: 4096,
             },
             0.5,
+            "25%",
         );
-        assert!(label.starts_with("25%"));
         // A quarter turn clockwise, from twelve to three o'clock.
         let end = *arc.last().unwrap();
         assert!(arc[0].x < end.x && arc[0].y < end.y);
-        let (label, complete) = render(State::Verifying, 0.75);
-        assert!(label.starts_with("100%"));
+        let complete = render(State::Verifying, 0.75, "100%");
         assert!(complete[0].distance(*complete.last().unwrap()) < 0.01);
     }
 

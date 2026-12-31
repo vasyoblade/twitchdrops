@@ -1,6 +1,7 @@
-//! Native desktop client. Networking and image decoding run off the UI thread.
+//! Native desktop client. Networking and reward image decoding run off the UI thread.
 use std::{
     path::PathBuf,
+    sync::Arc,
     time::{Duration, Instant, SystemTime},
 };
 
@@ -28,6 +29,8 @@ const VIOLET: Color32 = Color32::from_rgb(128, 78, 237);
 const LILAC: Color32 = Color32::from_rgb(192, 164, 255);
 const GREEN: Color32 = Color32::from_rgb(85, 222, 174);
 const CORAL: Color32 = Color32::from_rgb(255, 144, 156);
+const VERSION_LABEL: &str = concat!("Версия ", env!("CARGO_PKG_VERSION"));
+const ICON_PNG: &[u8] = include_bytes!("../assets/drops.png");
 
 pub fn run(
     engine: Engine,
@@ -36,8 +39,10 @@ pub fn run(
     auto_claim: bool,
     category_path: PathBuf,
 ) -> anyhow::Result<()> {
+    let icon = Arc::new(eframe::icon_data::from_png_bytes(ICON_PNG)?);
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
+            .with_icon(icon.clone())
             .with_inner_size([960., 730.])
             .with_min_inner_size([780., 600.]),
         ..Default::default()
@@ -60,7 +65,7 @@ pub fn run(
                         .ok()
                         .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                         .unwrap_or(false),
-                    ..Default::default()
+                    ..View::new(&cc.egui_ctx, &icon)
                 },
                 #[cfg(target_os = "macos")]
                 sleep_path,
@@ -164,30 +169,13 @@ fn primary(label: &str, width: f32) -> Button<'static> {
         .corner_radius(9)
 }
 
-// A small vector mark that scales with the rest of the UI on high-DPI screens.
-fn brand(ui: &mut Ui, size: f32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-    let at = |x, y| rect.min + vec2(x, y) * size;
-    let painter = ui.painter();
-    let mut points = vec![at(0.5, 0.01)];
-    for i in 0..=24 {
-        let angle = (-36. + i as f32 * 10.5).to_radians();
-        points.push(at(0.5, 0.58) + egui::Vec2::angled(angle) * (0.39 * size));
-    }
-    painter.add(egui::Shape::convex_polygon(points, VIOLET, Stroke::NONE));
-    painter.line(
-        vec![at(0.32, 0.58), at(0.45, 0.71), at(0.68, 0.48)],
-        Stroke::new(size * 0.083, WHITE),
-    );
-}
-
 fn dot(ui: &mut Ui, color: Color32) {
     let (rect, _) = ui.allocate_exact_size(vec2(10., 10.), Sense::hover());
     ui.painter().circle_filled(rect.center(), 4., color);
 }
 
-#[derive(Default)]
 struct View {
+    brand: egui::TextureHandle,
     category: CategoryField,
     thumbnails: Thumbnails,
     claim: bool,
@@ -201,6 +189,34 @@ struct View {
 }
 
 impl View {
+    fn new(ctx: &Context, icon: &egui::IconData) -> Self {
+        let size = [icon.width as usize, icon.height as usize];
+        let brand = ctx.load_texture(
+            "drops-icon",
+            egui::ColorImage::from_rgba_unmultiplied(size, &icon.rgba),
+            egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)),
+        );
+        Self {
+            brand,
+            category: CategoryField::default(),
+            thumbnails: Thumbnails::default(),
+            claim: false,
+            copied: None,
+            #[cfg(target_os = "macos")]
+            keep_awake: false,
+            #[cfg(target_os = "macos")]
+            sleep_save_failed: false,
+            #[cfg(target_os = "macos")]
+            updater: updater::Updater::default(),
+        }
+    }
+
+    fn brand(&self, ui: &mut Ui, size: f32) {
+        let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
+        // Let the app icon's transparent margins extend into the existing spacing.
+        egui::Image::from_texture(&self.brand).paint_at(ui, rect.expand(size * 0.1));
+    }
+
     fn show(&mut self, ctx: &Context, state: &Snapshot) -> Option<Command> {
         let mut action = None;
         egui::SidePanel::left("controls")
@@ -208,22 +224,17 @@ impl View {
             .exact_width(258.)
             .frame(Frame::new().fill(PANEL).inner_margin(22))
             .show(ctx, |ui| {
-                let footer = if cfg!(target_os = "macos") { 76. } else { 42. };
-                let height = (ui.available_height() - footer).max(0.);
+                let height = (ui.available_height() - 32. - ui.spacing().item_spacing.y).max(0.);
                 ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("settings")
                         .auto_shrink([false, false])
                         .show(ui, |ui| action = self.controls(ui, state));
                 });
-                ui.spacing_mut().item_spacing.y = 3.;
-                ui.label(text(
-                    concat!("Версия ", env!("CARGO_PKG_VERSION")),
-                    13.,
-                    MUTED,
-                ));
                 #[cfg(target_os = "macos")]
-                self.updater.button(ui);
+                self.updater.footer(ui);
+                #[cfg(not(target_os = "macos"))]
+                ui.label(text(VERSION_LABEL, 13., MUTED));
             });
 
         egui::CentralPanel::default()
@@ -257,7 +268,7 @@ impl View {
     fn controls(&mut self, ui: &mut Ui, state: &Snapshot) -> Option<Command> {
         let mut action = None;
         ui.horizontal(|ui| {
-            brand(ui, 36.);
+            self.brand(ui, 36.);
             ui.label(text("Drops", 26., WHITE).strong());
         });
         ui.add_space(18.);
@@ -349,7 +360,7 @@ impl View {
         let height = if state.busy { 370. } else { 250. };
         ui.add_space(((ui.available_height() - height) * 0.5).max(0.));
         ui.vertical_centered(|ui| {
-            brand(ui, 62.);
+            self.brand(ui, 62.);
             ui.add_space(10.);
             if let Some(code) = &state.device_code {
                 ui.label(text("Вход по коду Twitch TV", 26., WHITE).strong());
@@ -695,7 +706,10 @@ mod tests {
     fn login_and_progress_render_without_side_effects() {
         let ctx = Context::default();
         configure(&ctx);
-        let mut view = View::default();
+        let icon = eframe::icon_data::from_png_bytes(ICON_PNG).unwrap();
+        assert_eq!((icon.width, icon.height), (512, 512));
+        assert_eq!(icon.rgba[3], 0);
+        let mut view = View::new(&ctx, &icon);
         let login = Snapshot {
             busy: true,
             device_code: Some("TESTCODE".into()),

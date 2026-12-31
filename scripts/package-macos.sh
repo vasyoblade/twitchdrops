@@ -65,7 +65,8 @@ PLIST
 plutil -lint "$contents/Info.plist"
 
 xcrun swiftc -module-cache-path "$CLANG_MODULE_CACHE_PATH" scripts/macos-icon.swift -o "$work/icon"
-"$work/icon" "$contents/Resources/Drops.icns"
+"$work/icon" "$work/Drops.iconset"
+iconutil -c icns -o "$contents/Resources/Drops.icns" "$work/Drops.iconset"
 codesign --force --sign - --timestamp=none "$app"
 codesign --verify --strict "$app"
 

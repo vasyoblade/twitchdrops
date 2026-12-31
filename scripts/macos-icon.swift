@@ -1,4 +1,5 @@
-// Rasterize the same purple drop and check mark as src/gui.rs at each ICNS scale.
+// Generate the embedded window icon with: swift scripts/macos-icon.swift assets/drops.png
+// The packaging step uses the same drawing for all ten macOS icon records.
 import CoreGraphics
 import Foundation
 import ImageIO
@@ -6,68 +7,98 @@ import ImageIO
 let output = URL(fileURLWithPath: CommandLine.arguments[1])
 let space = CGColorSpace(name: CGColorSpace.sRGB)!
 
+func color(_ rgb: Int, _ opacity: CGFloat = 1) -> CGColor {
+    CGColor(colorSpace: space, components: [
+        CGFloat((rgb >> 16) & 255) / 255, CGFloat((rgb >> 8) & 255) / 255,
+        CGFloat(rgb & 255) / 255, opacity
+    ])!
+}
+
 func icon(pixels: Int) -> CGImage {
-    let context = CGContext(
-        data: nil, width: pixels, height: pixels, bitsPerComponent: 8, bytesPerRow: 0,
-        space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
-    )!
+    let c = CGContext(data: nil, width: pixels, height: pixels, bitsPerComponent: 8,
+                      bytesPerRow: 0, space: space, bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
     let scale = CGFloat(pixels) / 1024
-    context.translateBy(x: 0, y: CGFloat(pixels))
-    context.scaleBy(x: scale, y: -scale)
+    c.translateBy(x: 0, y: CGFloat(pixels))
+    c.scaleBy(x: scale, y: -scale)
 
-    let tile = CGRect(x: 100, y: 100, width: 824, height: 824)
-    context.addPath(CGPath(roundedRect: tile, cornerWidth: 182, cornerHeight: 182, transform: nil))
-    context.clip()
-    let background = CGGradient(
-        colorsSpace: space,
-        colors: [
-            CGColor(red: 0.21, green: 0.19, blue: 0.30, alpha: 1),
-            CGColor(red: 0.06, green: 0.06, blue: 0.10, alpha: 1)
-        ] as CFArray,
-        locations: [0, 1]
-    )!
-    context.drawLinearGradient(background, start: CGPoint(x: 512, y: 100),
-                               end: CGPoint(x: 512, y: 924), options: [])
+    func gradient(_ colors: [CGColor], _ from: CGPoint, _ to: CGPoint) {
+        let g = CGGradient(colorsSpace: space, colors: colors as CFArray, locations: nil)!
+        c.drawLinearGradient(g, start: from, end: to, options: [.drawsBeforeStartLocation, .drawsAfterEndLocation])
+    }
+    func glow(_ rgb: Int, _ opacity: CGFloat, _ center: CGPoint, _ radius: CGFloat) {
+        let g = CGGradient(colorsSpace: space, colors: [color(rgb, opacity), color(rgb, 0)] as CFArray, locations: nil)!
+        c.drawRadialGradient(g, startCenter: center, startRadius: 0, endCenter: center, endRadius: radius, options: [])
+    }
+    let tile = CGPath(roundedRect: CGRect(x: 100, y: 100, width: 824, height: 824),
+                      cornerWidth: 189, cornerHeight: 189, transform: nil)
+    c.saveGState()
+    c.setShadow(offset: CGSize(width: 0, height: -12 * scale), blur: 24 * scale, color: color(0x140528, 0.32))
+    c.addPath(tile)
+    c.setFillColor(color(0x6324DE))
+    c.fillPath()
+    c.restoreGState()
+    c.addPath(tile)
+    c.clip()
+    gradient([color(0xA662FF), color(0x873CFF), color(0x5416C6)],
+             CGPoint(x: 410, y: 96), CGPoint(x: 640, y: 920))
+    glow(0xF2ABFF, 0.48, CGPoint(x: 220, y: 50), 535)
+    glow(0x5354FF, 0.75, CGPoint(x: 935, y: 740), 495)
+    glow(0xC45AFF, 0.42, CGPoint(x: 120, y: 890), 480)
+    c.setLineWidth(10)
+    c.addPath(tile)
+    c.replacePathWithStrokedPath()
+    c.saveGState()
+    c.clip()
+    gradient([color(0xFFFFFF, 0.55), color(0xFFFFFF, 0.05), color(0x2D0079, 0.35)],
+             CGPoint(x: 512, y: 100), CGPoint(x: 512, y: 924))
+    c.restoreGState()
 
-    context.translateBy(x: 184, y: 190)
-    context.scaleBy(x: 656, y: 656)
-    let drop = CGMutablePath()
-    drop.move(to: CGPoint(x: 0.5, y: 0.01))
-    drop.addArc(center: CGPoint(x: 0.5, y: 0.58), radius: 0.39,
-                startAngle: -.pi / 5, endAngle: .pi * 1.2, clockwise: false)
-    drop.closeSubpath()
-    context.addPath(drop)
-    context.setFillColor(red: 128.0 / 255, green: 78.0 / 255, blue: 237.0 / 255, alpha: 1)
-    context.fillPath()
+    // Angular speech bubble, stepped tail and two high-contrast bars.
+    let mark = CGMutablePath()
+    func polygon(_ points: [(Int, Int)]) {
+        mark.addLines(between: points.map { CGPoint(x: $0.0, y: $0.1) })
+        mark.closeSubpath()
+    }
+    polygon([(311, 231), (786, 231), (786, 555), (634, 707),
+             (521, 707), (392, 836), (392, 707), (238, 707), (238, 304)])
+    polygon([(321, 295), (720, 295), (720, 525), (612, 633),
+             (502, 633), (429, 706), (429, 633), (321, 633)])
+    for x in [438, 583] {
+        mark.addRect(CGRect(x: x, y: 367, width: 61, height: 166))
+    }
 
-    context.setStrokeColor(red: 1, green: 1, blue: 1, alpha: 1)
-    context.setLineCap(.round)
-    context.setLineJoin(.round)
-    context.setLineWidth(pixels <= 32 ? 0.107 : 0.083)
-    context.move(to: CGPoint(x: 0.32, y: 0.58))
-    context.addLine(to: CGPoint(x: 0.45, y: 0.71))
-    context.addLine(to: CGPoint(x: 0.68, y: 0.48))
-    context.strokePath()
-    return context.makeImage()!
+    c.saveGState()
+    c.translateBy(x: 0, y: 14)
+    c.setShadow(offset: CGSize(width: 0, height: -10 * scale), blur: 24 * scale, color: color(0x24026D, 0.6))
+    c.addPath(mark)
+    c.setFillColor(color(0x4812A8))
+    c.fillPath(using: .evenOdd)
+    c.restoreGState()
+
+    c.addPath(mark)
+    c.clip(using: .evenOdd)
+    gradient([color(0xFFFFFF), color(0xFFFDFF), color(0xEDE3FF)],
+             CGPoint(x: 512, y: 230), CGPoint(x: 512, y: 830))
+    return c.makeImage()!
 }
 
-// ICNS contains tagged PNG records. Lengths include each record's 8-byte header.
-func record(_ tag: String, _ payload: Data) -> Data {
-    var data = Data(tag.utf8)
-    var length = UInt32(8 + payload.count).bigEndian
-    withUnsafeBytes(of: &length) { data.append(contentsOf: $0) }
-    data.append(payload)
-    return data
-}
-let sizes = [("icp4",16), ("ic11",32), ("icp5",32), ("ic12",64),
-             ("ic07",128), ("ic13",256), ("ic08",256), ("ic14",512),
-             ("ic09",512), ("ic10",1024)]
-var records = Data()
-for (tag, pixels) in sizes {
+func png(_ pixels: Int) -> Data {
     let data = NSMutableData()
-    let png = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil)!
-    CGImageDestinationAddImage(png, icon(pixels: pixels), nil)
-    guard CGImageDestinationFinalize(png) else { fatalError("PNG encoding failed") }
-    records.append(record(tag, data as Data))
+    let destination = CGImageDestinationCreateWithData(data, "public.png" as CFString, 1, nil)!
+    CGImageDestinationAddImage(destination, icon(pixels: pixels), nil)
+    guard CGImageDestinationFinalize(destination) else { fatalError("PNG encoding failed") }
+    return data as Data
 }
-try record("icns", records).write(to: output)
+
+if output.pathExtension == "png" {
+    try png(512).write(to: output)
+} else {
+    // Let macOS choose the correct encoding for legacy and Retina representations.
+    precondition(output.pathExtension == "iconset")
+    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: false)
+    for size in [16, 32, 128, 256, 512] {
+        let name = "icon_\(size)x\(size)"
+        try png(size).write(to: output.appendingPathComponent(name + ".png"))
+        try png(size * 2).write(to: output.appendingPathComponent(name + "@2x.png"))
+    }
+}
