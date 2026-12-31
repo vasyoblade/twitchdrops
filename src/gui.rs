@@ -208,7 +208,7 @@ impl View {
             .exact_width(258.)
             .frame(Frame::new().fill(PANEL).inner_margin(22))
             .show(ctx, |ui| {
-                let footer = if cfg!(target_os = "macos") { 68. } else { 42. };
+                let footer = if cfg!(target_os = "macos") { 76. } else { 42. };
                 let height = (ui.available_height() - footer).max(0.);
                 ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
                     egui::ScrollArea::vertical()

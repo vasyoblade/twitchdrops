@@ -1,4 +1,5 @@
 use std::{
+    f32::consts::{FRAC_PI_2, TAU},
     path::PathBuf,
     process::Command,
     sync::mpsc::{self, Receiver, TryRecvError},
@@ -6,11 +7,11 @@ use std::{
 };
 
 use eframe::egui::{
-    Align2, Area, Button, Color32, Context, Frame, Order, ProgressBar, Sense, Shadow, Spinner,
-    Stroke, Ui, ViewportCommand, vec2,
+    Align2, Area, Button, Color32, Context, CursorIcon, FontId, Frame, Order, Rect, Response,
+    Sense, Shadow, Stroke, Ui, Vec2, ViewportCommand, WidgetInfo, WidgetType, vec2,
 };
 
-use super::{BORDER, CORAL, GREEN, LILAC, MUTED, PANEL, VIOLET, WHITE, primary, text};
+use super::{BORDER, CORAL, GREEN, LILAC, MUTED, PANEL, VIOLET, WHITE, text};
 use crate::{
     install,
     updates::{self, Release},
@@ -23,7 +24,7 @@ pub(super) struct Updater {
     state: State,
     worker: Option<Receiver<Event>>,
     saved: Option<PathBuf>,
-    installing: Option<Release>,
+    installing: bool,
 }
 
 #[derive(Default)]
@@ -50,23 +51,41 @@ enum Event {
 
 impl Updater {
     pub fn button(&mut self, ui: &mut Ui) {
-        if self.open && matches!(self.state, State::Checking) {
-            ui.horizontal(|ui| {
-                ui.add(Spinner::new().size(14.).color(LILAC));
-                ui.label(text("Проверяю обновления…", 13., LILAC));
-            });
-            return;
-        }
-        let label = match self.state {
-            State::Available(_) => "Есть обновление",
-            State::Downloading { .. } | State::Verifying | State::Installing(_) => "Обновление…",
-            _ => "Проверить наличие обновлений",
+        let (label, busy, fraction) = match &self.state {
+            State::Checking if self.open => ("Проверяю обновления…".into(), true, None),
+            State::Available(release) => (format!("Обновить до {}", release.version), false, None),
+            State::Downloading { done: 0, .. } => ("Начинаю загрузку…".into(), true, None),
+            State::Downloading { done, total } => (
+                format!(
+                    "{}% · {:.1} из {:.1} МиБ",
+                    done * 100 / total,
+                    mib(*done),
+                    mib(*total)
+                ),
+                true,
+                Some(*done as f32 / *total as f32),
+            ),
+            State::Verifying => ("Проверяю архив…".into(), true, None),
+            State::Installing(_) => ("Устанавливаю…".into(), true, None),
+            State::Restarting => ("Перезапускаю…".into(), true, None),
+            _ => ("Проверить наличие обновлений".into(), false, None),
         };
-        if ui.link(text(label, 13., LILAC)).clicked() {
+        let available = matches!(self.state, State::Available(_));
+        let response = update_button(ui, &label, busy, fraction, available);
+        if response.clicked() && !busy {
             self.open = true;
-            if matches!(self.state, State::Idle | State::Current | State::Failed(_)) {
-                self.start(ui.ctx(), None);
-            }
+            let release = match &self.state {
+                State::Available(release) => Some(release.clone()),
+                _ => None,
+            };
+            self.start(ui.ctx(), release);
+            ui.ctx().request_repaint();
+        }
+        if let State::Available(release) = &self.state {
+            response.on_hover_text(format!(
+                "Скачать {:.1} МиБ, установить и перезапустить Drops. После перезапуска включите фарм вручную.",
+                mib(release.bytes)
+            ));
         }
     }
 
@@ -76,7 +95,7 @@ impl Updater {
         }
         self.shown_at = None;
         self.saved = None;
-        self.installing = release.clone();
+        self.installing = release.is_some();
         self.state = match &release {
             None => State::Checking,
             Some(r) => State::Downloading {
@@ -168,17 +187,31 @@ impl Updater {
             self.start(ctx, None);
         }
         self.poll(ctx);
-        if !self.open || matches!(self.state, State::Checking | State::Idle) {
+        if !self.open {
             return;
         }
+        let (title, subtitle, timeout) = match &self.state {
+            State::Current => (
+                "Установлена последняя версия",
+                concat!("Drops ", env!("CARGO_PKG_VERSION")),
+                Some(4.0),
+            ),
+            State::Failed(error) if self.installing => {
+                ("Не удалось обновить Drops", error.as_str(), None)
+            }
+            State::Failed(error) => (
+                "Не удалось проверить обновления",
+                error.as_str(),
+                Some(10.0),
+            ),
+            _ => return,
+        };
+        let success = matches!(self.state, State::Current);
+        let accent = if success { GREEN } else { CORAL };
+        let subtitle = subtitle.to_owned();
 
         // Timers start when the result arrives, independent of network latency.
         let now = ctx.input(|i| i.time);
-        let timeout = match self.state {
-            State::Current => Some(4.0),
-            State::Failed(_) if self.installing.is_none() => Some(10.0),
-            _ => None,
-        };
         let mut opacity = 1.0;
         if let Some(timeout) = timeout {
             let remaining = timeout - (now - *self.shown_at.get_or_insert(now));
@@ -195,43 +228,6 @@ impl Updater {
             }
         }
 
-        let (title, subtitle, accent) = match &self.state {
-            State::Current => (
-                "Установлена последняя версия".to_owned(),
-                concat!("Drops ", env!("CARGO_PKG_VERSION")).to_owned(),
-                GREEN,
-            ),
-            State::Failed(error) => (
-                if self.installing.is_some() {
-                    "Не удалось обновить Drops"
-                } else {
-                    "Не удалось проверить обновления"
-                }
-                .to_owned(),
-                error.clone(),
-                CORAL,
-            ),
-            State::Available(release) => (
-                format!("Доступна версия {}", release.version),
-                format!(
-                    "macOS · {:.1} МиБ. После перезапуска включите фарм вручную.",
-                    mib(release.bytes)
-                ),
-                LILAC,
-            ),
-            _ => (
-                self.installing.as_ref().map_or_else(
-                    || "Обновление Drops".to_owned(),
-                    |release| format!("Обновление до {}", release.version),
-                ),
-                "Приложение перезапустится автоматически.".to_owned(),
-                LILAC,
-            ),
-        };
-        let dismissible = matches!(
-            self.state,
-            State::Current | State::Available(_) | State::Failed(_)
-        );
         let toast = Area::new("drops-update-toast".into())
             .order(Order::Foreground)
             .anchor(Align2::RIGHT_BOTTOM, [-22., -22. + 8. * (1. - opacity)])
@@ -252,107 +248,125 @@ impl Updater {
                     .show(ui, |ui| {
                         ui.set_width(336.);
                         ui.horizontal_top(|ui| {
-                            update_icon(ui, &self.state, accent);
+                            update_icon(ui, success, accent);
                             ui.vertical(|ui| {
                                 ui.set_width(258.);
                                 ui.spacing_mut().item_spacing.y = 3.;
                                 ui.label(text(title, 15., WHITE).strong());
                                 ui.label(text(subtitle, 13., MUTED));
                             });
-                            if dismissible {
-                                ui.spacing_mut().button_padding = vec2(3., 0.);
-                                let close = Button::new(text("×", 20., MUTED)).frame(false);
-                                if ui.add(close).on_hover_text("Закрыть").clicked() {
-                                    self.open = false;
-                                    self.shown_at = None;
-                                }
+                            ui.spacing_mut().button_padding = vec2(3., 0.);
+                            let close = Button::new(text("×", 20., MUTED)).frame(false);
+                            if ui.add(close).on_hover_text("Закрыть").clicked() {
+                                self.open = false;
+                                self.shown_at = None;
                             }
                         });
-                        self.actions(ui);
+                        if !success {
+                            if let Some(path) = &self.saved {
+                                ui.label(text(
+                                    "Проверенный архив сохранён в «Загрузках».",
+                                    13.,
+                                    MUTED,
+                                ));
+                                if ui.button("Показать в Finder").clicked() {
+                                    let _ =
+                                        Command::new("/usr/bin/open").arg("-R").arg(path).status();
+                                }
+                            }
+                            if ui
+                                .link(text("Повторить проверку", 14., LILAC).strong())
+                                .clicked()
+                            {
+                                self.start(ui.ctx(), None);
+                            }
+                        }
                     });
             });
         if matches!(self.state, State::Failed(_)) && toast.response.contains_pointer() {
             self.shown_at = Some(now);
         }
     }
+}
 
-    fn actions(&mut self, ui: &mut Ui) {
-        let width = ui.available_width();
-        match &self.state {
-            State::Idle | State::Checking | State::Current => {}
-            State::Available(release) => {
-                if ui.add(primary("Обновить", width)).clicked() {
-                    self.start(ui.ctx(), Some(release.clone()));
-                }
-            }
-            State::Downloading { done, total } => {
-                let percent = done * 100 / total;
-                let label = format!(
-                    "Скачиваю · {percent}% · {:.1} из {:.1} МиБ",
-                    mib(*done),
-                    mib(*total)
-                );
-                progress(ui, *done as f32 / *total as f32, &label);
-            }
-            State::Verifying | State::Installing(_) | State::Restarting => {
-                let label = match self.state {
-                    State::Verifying => "Проверяю обновление…",
-                    State::Installing(_) => "Устанавливаю…",
-                    _ => "Перезапускаю Drops…",
-                };
-                progress(ui, 1., label);
-            }
-            State::Failed(_) => {
-                if let Some(path) = &self.saved {
-                    ui.label(text(
-                        "Проверенный архив сохранён в «Загрузках».",
-                        13.,
-                        MUTED,
-                    ));
-                    if ui.button("Показать в Finder").clicked() {
-                        let _ = Command::new("/usr/bin/open").arg("-R").arg(path).status();
-                    }
-                }
-                if ui
-                    .link(text("Повторить проверку", 14., LILAC).strong())
-                    .clicked()
-                {
-                    self.start(ui.ctx(), None);
-                }
-            }
-        }
+// The idle button and progress indicator share a fixed slot in the sidebar.
+fn update_button(
+    ui: &mut Ui,
+    label: &str,
+    busy: bool,
+    fraction: Option<f32>,
+    available: bool,
+) -> Response {
+    let sense = if busy { Sense::hover() } else { Sense::click() };
+    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), sense);
+    let kind = if busy {
+        WidgetType::ProgressIndicator
+    } else {
+        WidgetType::Button
+    };
+    response.widget_info(|| WidgetInfo::labeled(kind, !busy, label));
+    let t = ui.ctx().animate_bool_with_time(response.id, busy, 0.16);
+    let painter = ui.painter();
+    let hover = !busy && (response.hovered() || response.has_focus());
+    let fill = if available {
+        VIOLET
+    } else if hover {
+        BORDER
+    } else {
+        PANEL.lerp_to_gamma(BORDER, 0.55)
+    };
+    let pill = Rect::from_min_size(rect.min, vec2(rect.width() * (1. - t) + 34. * t, 34.));
+    painter.rect_filled(pill, 17, fill.gamma_multiply(1. - t));
+    if !busy {
+        let fg = if available || hover { WHITE } else { LILAC };
+        painter.text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(12.5),
+            fg.gamma_multiply(1. - t),
+        );
+        return response.on_hover_cursor(CursorIcon::PointingHand);
     }
-}
 
-fn progress(ui: &mut Ui, fraction: f32, label: &str) {
-    ui.add(
-        ProgressBar::new(fraction)
-            .desired_width(ui.available_width())
-            .desired_height(42.)
-            .corner_radius(9)
-            .fill(VIOLET)
-            .text(text(label, 15., WHITE).strong()),
+    let center = rect.left_center() + vec2(17., 0.);
+    let radius = 13.;
+    let stroke = Stroke::new(2.3, LILAC.gamma_multiply(t));
+    painter.circle_stroke(center, radius, Stroke::new(2.3, BORDER.gamma_multiply(t)));
+    let (start, sweep) = if let Some(fraction) = fraction {
+        (-FRAC_PI_2, TAU * fraction.clamp(0., 1.))
+    } else {
+        ui.ctx().request_repaint_after(Duration::from_millis(16));
+        let phase = ui.input(|i| i.time.fract() as f32);
+        (TAU * phase - FRAC_PI_2, TAU * 0.28)
+    };
+    let arc = (0..=64)
+        .map(|i| center + Vec2::angled(start + sweep * i as f32 / 64.) * radius)
+        .collect();
+    painter.line(arc, stroke);
+    painter.text(
+        center + vec2(25., 0.),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.),
+        WHITE.gamma_multiply(t),
     );
+    response
 }
 
-fn update_icon(ui: &mut Ui, state: &State, accent: Color32) {
+fn update_icon(ui: &mut Ui, success: bool, accent: Color32) {
     let (rect, _) = ui.allocate_exact_size(vec2(34., 34.), Sense::hover());
     let center = rect.center();
     let painter = ui.painter();
     painter.circle_filled(center, 17., accent.gamma_multiply(0.14));
     let stroke = Stroke::new(2.4, accent);
     let at = |x, y| center + vec2(x, y);
-    match state {
-        State::Current => painter.line(vec![at(-7., 0.), at(-2., 5.), at(7., -5.)], stroke),
-        State::Failed(_) => {
-            painter.line_segment([at(0., -7.), at(0., 1.)], stroke);
-            painter.circle_filled(at(0., 6.), 1.5, accent)
-        }
-        _ => {
-            painter.line_segment([at(0., -7.), at(0., 6.)], stroke);
-            painter.line(vec![at(-6., 0.), at(0., 6.), at(6., 0.)], stroke)
-        }
-    };
+    if success {
+        painter.line(vec![at(-7., 0.), at(-2., 5.), at(7., -5.)], stroke);
+    } else {
+        painter.line_segment([at(0., -7.), at(0., 1.)], stroke);
+        painter.circle_filled(at(0., 6.), 1.5, accent);
+    }
 }
 
 fn mib(bytes: u64) -> f64 {
@@ -362,7 +376,71 @@ fn mib(bytes: u64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::{Pos2, RawInput, Rect, Shape};
+    use eframe::egui::{CentralPanel, Pos2, RawInput, Shape};
+
+    #[test]
+    fn sidebar_spinner_rotates_then_shows_download_fraction_without_a_toast() {
+        let ctx = Context::default();
+        super::super::configure(&ctx);
+        let render = |state, time| {
+            let mut updater = Updater {
+                state,
+                open: true,
+                ..Default::default()
+            };
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(214., 60.))),
+                time: Some(time),
+                ..Default::default()
+            };
+            let output = ctx.run(input, |ctx| {
+                CentralPanel::default()
+                    .frame(Frame::NONE)
+                    .show(ctx, |ui| updater.button(ui));
+                updater.show(ctx);
+            });
+            let mut label = String::new();
+            let mut arc = Vec::new();
+            for s in output.shapes {
+                match s.shape {
+                    Shape::Path(path) => arc = path.points,
+                    Shape::Text(t) => {
+                        assert!(t.visual_bounding_rect().right() <= 214.);
+                        label = t.galley.text().to_owned();
+                    }
+                    _ => {}
+                }
+            }
+            assert!(updater.shown_at.is_none());
+            (label, arc)
+        };
+        let (_, start) = render(State::Checking, 0.);
+        let (_, later) = render(State::Checking, 0.25);
+        assert_ne!(start[0], later[0]);
+        let (label, arc) = render(
+            State::Downloading {
+                done: 1024,
+                total: 4096,
+            },
+            0.5,
+        );
+        assert!(label.starts_with("25%"));
+        // A quarter turn clockwise, from twelve to three o'clock.
+        let end = *arc.last().unwrap();
+        assert!(arc[0].x < end.x && arc[0].y < end.y);
+        assert!(
+            frame(
+                &ctx,
+                &mut Updater {
+                    open: true,
+                    state: State::Verifying,
+                    ..Default::default()
+                },
+                1.
+            )
+            .is_empty()
+        );
+    }
 
     fn frame(ctx: &Context, updater: &mut Updater, time: f64) -> Vec<String> {
         let input = RawInput {
