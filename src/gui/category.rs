@@ -6,12 +6,14 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align, Button, Context, Frame, Key, Layout, Margin, Modifiers, Popup, PopupCloseBehavior,
-    Stroke, TextEdit, Ui,
-    text::{CCursor, CCursorRange},
+    Align, Context, CursorIcon, FontId, Frame, Image, Key, Layout, Margin, Modifiers, Popup,
+    PopupCloseBehavior, Rect, Response, Sense, Stroke, TextEdit, TextureHandle, Ui, WidgetInfo,
+    WidgetType, pos2,
+    text::{CCursor, CCursorRange, LayoutJob},
+    vec2,
 };
 
-use super::{BORDER, LILAC, MUTED, PANEL, WHITE, text};
+use super::{BORDER, LILAC, MUTED, PANEL, Thumbnails, VIOLET, WHITE, text};
 use crate::search::{Game, Search};
 use crate::{api, twitch};
 
@@ -82,7 +84,15 @@ impl CategoryField {
         } else {
             self.text.trim().to_owned()
         };
-        self.save_failed = api::save_json(path, &Game { name, slug }).is_err();
+        self.save_failed = api::save_json(
+            path,
+            &Game {
+                name,
+                slug,
+                cover_url: None,
+            },
+        )
+        .is_err();
     }
 
     fn target(&self) -> String {
@@ -190,7 +200,7 @@ impl CategoryField {
         })
     }
 
-    pub fn show(&mut self, ui: &mut Ui, editing: bool) -> bool {
+    pub fn show(&mut self, ui: &mut Ui, editing: bool, thumbnails: &mut Thumbnails) -> bool {
         let id = ui.make_persistent_id("game-search");
         if !editing {
             self.open = false;
@@ -262,16 +272,11 @@ impl CategoryField {
                     } else {
                         game.name.clone()
                     };
-                    let row = ui
-                        .add(
-                            Button::selectable(
-                                selected,
-                                text(label, 14., if selected { LILAC } else { WHITE }),
-                            )
-                            .truncate()
-                            .min_size(egui::vec2(0., 32.)),
-                        )
-                        .on_hover_text(&game.name);
+                    let cover = game
+                        .cover_url
+                        .as_deref()
+                        .and_then(|url| thumbnails.get(url));
+                    let row = suggestion(ui, &label, cover.as_ref(), selected);
                     if row.clicked() {
                         choice = Some(i);
                     }
@@ -295,14 +300,100 @@ impl CategoryField {
     }
 }
 
+fn suggestion(ui: &mut Ui, title: &str, cover: Option<&TextureHandle>, selected: bool) -> Response {
+    // Keep the hit area and text still when artwork arrives or is unavailable.
+    let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::click());
+    row.widget_info(|| WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), selected, title));
+    if selected || row.hovered() || row.has_focus() {
+        let fill = if selected {
+            VIOLET.gamma_multiply(0.25)
+        } else {
+            BORDER
+        };
+        ui.painter().rect_filled(rect, 6, fill);
+    }
+    let art = Rect::from_min_size(rect.min + vec2(6., 4.), vec2(27., 36.));
+    if let Some(texture) = cover {
+        Image::from_texture(texture)
+            .corner_radius(4)
+            .paint_at(ui, art);
+    } else {
+        let c = art.center();
+        ui.painter()
+            .rect_filled(art, 4, PANEL.lerp_to_gamma(MUTED, 0.15));
+        ui.painter().circle_filled(c + vec2(4., -4.), 2., MUTED);
+        ui.painter().line(
+            vec![
+                c + vec2(-8., 5.),
+                c + vec2(-3., -1.),
+                c + vec2(1., 3.),
+                c + vec2(4., 1.),
+                c + vec2(8., 5.),
+            ],
+            Stroke::new(1.3, MUTED),
+        );
+    }
+    let left = art.right() + 9.;
+    let color = if selected { LILAC } else { WHITE };
+    let mut job = LayoutJob::simple(
+        title.to_owned(),
+        FontId::proportional(14.),
+        color,
+        (rect.right() - left - 5.).max(1.),
+    );
+    job.wrap.max_rows = 2;
+    let label = ui.fonts_mut(|f| f.layout_job(job));
+    let origin = pos2(left, rect.center().y - label.size().y / 2.);
+    ui.painter().galley(origin, label, color);
+    row.on_hover_cursor(CursorIcon::PointingHand)
+        .on_hover_text(title)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use eframe::egui::{CentralPanel, ColorImage, Pos2, RawInput, Shape, TextureOptions};
+
+    #[test]
+    fn suggestions_keep_titles_aligned_and_paint_the_cover() {
+        let ctx = Context::default();
+        super::super::configure(&ctx);
+        let art = ctx.load_texture(
+            "cover",
+            ColorImage::filled([54, 72], VIOLET),
+            TextureOptions::LINEAR,
+        );
+        let input = RawInput {
+            screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(202., 120.))),
+            ..Default::default()
+        };
+        let frame = ctx.run(input, |ctx| {
+            CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                let a = suggestion(ui, "Escape from Tarkov", None, false);
+                let b = suggestion(ui, "Escape from Tarkov: Arena", Some(&art), true);
+                assert_eq!(a.rect.size(), b.rect.size());
+                assert!(b.rect.top() >= a.rect.bottom());
+            });
+        });
+        let mut titles = 0;
+        for shape in &frame.shapes {
+            if let Shape::Text(t) = &shape.shape {
+                titles += 1;
+                assert!(t.pos.x >= 40. && t.pos.x + t.galley.size().x <= 202.);
+                assert!(!t.galley.elided);
+            }
+        }
+        assert_eq!(titles, 2);
+        assert!(ctx.tessellate(frame.shapes, frame.pixels_per_point).iter().any(|p|
+            matches!(&p.primitive, eframe::egui::epaint::Primitive::Mesh(mesh) if mesh.texture_id == art.id())
+        ));
+    }
 
     fn game() -> Game {
         Game {
             name: "Dots".into(),
             slug: "dots-2013".into(),
+            cover_url: None,
         }
     }
 

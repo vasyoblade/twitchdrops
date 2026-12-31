@@ -274,7 +274,7 @@ impl View {
         ui.add_space(18.);
         ui.label(text("Категория Twitch", 15., WHITE).strong());
         let editing = !state.busy && !state.running && !state.claiming;
-        let submit = self.category.show(ui, editing);
+        let submit = self.category.show(ui, editing, &mut self.thumbnails);
         if self.category.save_failed {
             ui.label(text("Не удалось сохранить категорию", 13., CORAL));
         } else {

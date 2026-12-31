@@ -1,4 +1,4 @@
-//! Small anonymous requests for Twitch game names. The lookup has no OAuth credentials.
+//! Anonymous Twitch category search. Only names and slugs are persisted.
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
@@ -8,6 +8,8 @@ use std::{io::Read, time::Duration};
 pub struct Game {
     pub name: String,
     pub slug: String,
+    #[serde(skip)]
+    pub cover_url: Option<String>,
 }
 
 #[derive(Clone)]
@@ -19,31 +21,45 @@ pub struct Search {
 const QUERY: &str = r#"
 query GameNames($text: String!) {
     searchSuggestions(queryFragment: $text, withOfflineChannelContent: false) {
-        edges { node { content { ... on SearchSuggestionCategory { game { displayName name slug } } } } }
+        edges { node { content { ... on SearchSuggestionCategory { game { displayName name slug __ART__ } } } } }
     }
     searchFor(userQuery: $text, platform: "web") {
-        games { edges { item { ... on Game { displayName name slug } } } }
+        games { edges { item { ... on Game { displayName name slug __ART__ } } } }
     }
 }"#;
 
 impl Search {
     pub fn games(&self, text: &str) -> Result<Vec<Game>> {
-        let res = self
-            .http
-            .post("https://gql.twitch.tv/gql")
-            .header("Client-Id", &self.client_id)
-            .timeout(Duration::from_secs(4))
-            .json(&json!({"operationName":"GameNames","query":QUERY,"variables":{"text":text}}))
-            .send()?
-            .error_for_status()?;
-        let body: Value = serde_json::from_reader(res.take(256 * 1024))?;
+        let mut body = self.query(text, "boxArtURL(width: 54, height: 72)")?;
+        // Keep text autocomplete usable if Twitch rejects the optional artwork field.
+        if let Some(errors) = body["errors"].as_array()
+            && !errors.is_empty()
+            && errors.iter().all(|e| e.to_string().contains("boxArtURL"))
+            && !body["data"]["searchFor"]["games"]["edges"].is_array()
+        {
+            body = self.query(text, "")?;
+        }
         ensure!(
-            body["errors"].as_array().is_none_or(Vec::is_empty),
+            body["errors"].as_array().is_none_or(Vec::is_empty)
+                || body["data"]["searchFor"]["games"]["edges"].is_array(),
             "Twitch отклонил запрос поиска категорий"
         );
         let mut games = parse(&body["data"], text)?;
         games.truncate(8);
         Ok(games)
+    }
+
+    fn query(&self, text: &str, art: &str) -> Result<Value> {
+        let query = QUERY.replace("__ART__", art);
+        let res = self
+            .http
+            .post("https://gql.twitch.tv/gql")
+            .header("Client-Id", &self.client_id)
+            .timeout(Duration::from_secs(4))
+            .json(&json!({"operationName":"GameNames","query":query,"variables":{"text":text}}))
+            .send()?
+            .error_for_status()?;
+        Ok(serde_json::from_reader(res.take(256 * 1024))?)
     }
 }
 
@@ -56,7 +72,7 @@ fn parse(data: &Value, text: &str) -> Result<Vec<Game>> {
     let edges = data["searchFor"]["games"]["edges"]
         .as_array()
         .context("Нет списка категорий Twitch")?;
-    let mut games = Vec::new();
+    let mut games: Vec<Game> = Vec::new();
     for item in suggestions.chain(edges.iter().map(|v| &v["item"])) {
         let Some(name) = ["displayName", "name"]
             .into_iter()
@@ -71,13 +87,25 @@ fn parse(data: &Value, text: &str) -> Result<Vec<Game>> {
         if slug.is_empty()
             || slug.len() > 160
             || !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-            || games.iter().any(|g: &Game| g.slug == slug)
         {
+            continue;
+        }
+        let cover_url = item["boxArtURL"]
+            .as_str()
+            .filter(|s| {
+                s.starts_with("https://static-cdn.jtvnw.net/ttv-boxart/") && s.len() <= 4096
+            })
+            .map(str::to_owned);
+        if let Some(existing) = games.iter_mut().find(|g| g.slug == slug) {
+            if existing.cover_url.is_none() {
+                existing.cover_url = cover_url;
+            }
             continue;
         }
         games.push(Game {
             name: name.into(),
             slug: slug.into(),
+            cover_url,
         });
     }
     let key = text.trim().to_lowercase();
@@ -99,6 +127,35 @@ fn parse(data: &Value, text: &str) -> Result<Vec<Game>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cover_art_is_optional_merged_by_slug_and_never_persisted() {
+        let url = "https://static-cdn.jtvnw.net/ttv-boxart/491931_IGDB-54x72.jpg";
+        let other = "https://static-cdn.jtvnw.net/ttv-boxart/380978759_IGDB-54x72.jpg";
+        let data = json!({
+            "searchSuggestions": {"edges": [
+                {"node":{"content":{"game":{"slug":"eft","name":"Tarkov","boxArtURL":null}}}},
+                {"node":{"content":{"game":{"slug":"arena","name":"Tarkov: Arena","boxArtURL":other}}}}
+            ]},
+            "searchFor": {"games":{"edges":[
+                {"item":{"slug":"eft","name":"Tarkov","boxArtURL":url}},
+                {"item":{"slug":"other","name":"Other","boxArtURL":"https://example.org/image.png"}}
+            ]}}
+        });
+        let games = parse(&data, "Tarkov").unwrap();
+        assert_eq!(games.len(), 3);
+        assert_eq!(games[0].cover_url.as_deref(), Some(url));
+        assert_eq!(games[1].cover_url.as_deref(), Some(other));
+        assert!(games[2].cover_url.is_none());
+        let saved = serde_json::to_value(&games[0]).unwrap();
+        assert_eq!(saved, json!({"name":"Tarkov","slug":"eft"}));
+        assert!(
+            serde_json::from_value::<Game>(saved)
+                .unwrap()
+                .cover_url
+                .is_none()
+        );
+    }
     #[test]
     fn names_and_slugs() {
         let data = json!([

@@ -55,7 +55,8 @@ impl Thumbnails {
                 Err(TryRecvError::Disconnected) => (0, None),
             };
             self.bytes = self.bytes.saturating_add(size);
-            let texture = image.map(|img| ctx.load_texture("reward", img, TextureOptions::LINEAR));
+            let texture =
+                image.map(|img| ctx.load_texture("twitch-thumbnail", img, TextureOptions::LINEAR));
             self.cache.insert(url.clone(), (texture, Instant::now()));
             if self.cache.len() > MAX_ENTRIES
                 && let Some((oldest, _)) = self.cache.iter().min_by_key(|(_, (_, t))| *t)

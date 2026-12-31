@@ -15,7 +15,7 @@ env:
 
 jobs:
   macos:
-    runs-on: macos-26
+    runs-on: macos-15-intel
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
@@ -34,7 +34,7 @@ jobs:
       - name: Set up Rust for both architectures
         id: toolchain
         run: |
-          rustup toolchain install stable --profile minimal --target x86_64-apple-darwin
+          rustup toolchain install stable --profile minimal --target aarch64-apple-darwin
           rustup default stable
           echo "sdk=$(xcrun --sdk macosx --show-sdk-build-version)" >> "$GITHUB_OUTPUT"
 
@@ -45,16 +45,16 @@ jobs:
           shared-key: macos-universal-${{ steps.toolchain.outputs.sdk }}
           save-if: ${{ github.ref == 'refs/heads/main' }}
 
-      - name: Build for Apple Silicon
-        if: github.event_name != 'pull_request'
-        run: cargo +stable build --locked --release --target aarch64-apple-darwin
-
-      - name: Test the release build
-        run: cargo +stable test --locked --release --target aarch64-apple-darwin
-
       - name: Build for Intel
         if: github.event_name != 'pull_request'
         run: cargo +stable build --locked --release --target x86_64-apple-darwin
+
+      - name: Test the release build
+        run: cargo +stable test --locked --release --target x86_64-apple-darwin
+
+      - name: Build for Apple Silicon
+        if: github.event_name != 'pull_request'
+        run: cargo +stable build --locked --release --target aarch64-apple-darwin
 
       - name: Combine architectures and sign Drops.app
         if: github.ref_type == 'tag'
@@ -78,7 +78,7 @@ jobs:
         run: |
           export DROPS_VERIFY=$(mktemp -d "$RUNNER_TEMP/verify.XXXXXXXX")
           cp "target/release/$ARCHIVE" "$DROPS_VERIFY/release.zip"
-          cargo +stable test --locked --release --target aarch64-apple-darwin \
+          cargo +stable test --locked --release --target x86_64-apple-darwin \
             install::tests::packaged_update_is_installable -- --ignored --exact
 
       - name: Create and inspect the Finder disk image
