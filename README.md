@@ -1,8 +1,8 @@
-# Drops 0.2.11
+# Drops 0.3.0
 
 Приложение для Windows и macOS, которое собирает Twitch Drops в фоне без видео и звука. Выберите игру, а Drops подберёт стримера и покажет прогресс по каждой награде.
 
-**[Скачать для Windows x64](https://github.com/vasyoblade/twitchdrops/releases/download/windows-v0.2.11/Drops.exe)** · **[Скачать для Mac](https://github.com/vasyoblade/twitchdrops/releases/latest/download/Drops-macOS-universal.dmg)** (Apple Silicon и Intel)
+**[Скачать для Windows x64](https://github.com/vasyoblade/twitchdrops/releases/latest/download/Drops.exe)** · **[Скачать для Mac](https://github.com/vasyoblade/twitchdrops/releases/latest/download/Drops-macOS-universal.dmg)** (Apple Silicon и Intel)
 
 ## Как начать
 

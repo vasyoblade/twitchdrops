@@ -1,0 +1,72 @@
+name: Release Drops
+
+on:
+  push:
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  macos:
+    uses: ./.github/workflows/macos.yml
+
+  windows:
+    uses: ./.github/workflows/windows.yml
+
+  publish:
+    needs: [macos, windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency: drops-publish
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: windows-x64
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: macos-release
+
+      - name: Verify and publish both platforms together
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          files=()
+          for file in Drops.exe Drops-macOS-universal.dmg Drops-macOS-universal.zip; do
+            test -s "$file"
+            sha256sum "$file" | cmp - "$file.sha256"
+            files+=("$file" "$file.sha256")
+          done
+
+          url="$GITHUB_SERVER_URL/$GH_REPO/releases/download/$tag"
+          cat > notes.md <<EOF
+          **[Скачать для Windows x64]($url/Drops.exe)** · **[Скачать для Mac]($url/Drops-macOS-universal.dmg)**
+
+          - **Windows** — запустите Drops.exe. Установка не требуется.
+          - **Mac с Apple Silicon или Intel** — откройте DMG и перетащите Drops в «Программы». ZIP нужен для обновления из приложения.
+
+          У EXE нет подписи издателя. Приложение для Mac подписано локально, без нотарификации Apple.
+          EOF
+
+          if draft=$(gh release view "$tag" --json isDraft --jq '.isDraft'); then
+            if [[ "$draft" != true ]]; then
+              echo "Release $tag is already published."
+              exit 0
+            fi
+          else
+            gh release create "$tag" --verify-tag --draft --title "Drops $tag" --notes-file notes.md
+          fi
+          gh release upload "$tag" "${files[@]}" --clobber
+          # A delayed build of an older tag must not replace a newer release.
+          current=$(gh release list --limit 100 --json isLatest,tagName --jq '.[] | select(.isLatest) | .tagName')
+          latest=true
+          if [[ -n "$current" && "$(printf '%s\n' "$current" "$tag" | sort -V | tail -1)" != "$tag" ]]; then
+            latest=false
+          fi
+          gh release edit "$tag" --draft=false --latest="$latest"

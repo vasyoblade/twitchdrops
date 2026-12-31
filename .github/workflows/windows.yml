@@ -4,7 +4,7 @@ on:
   pull_request:
   push:
     branches: [main]
-    tags: ['windows-v[0-9]+.[0-9]+.[0-9]+']
+  workflow_call:
 
 permissions:
   contents: read
@@ -31,7 +31,7 @@ jobs:
         run: |
           cargo +stable build --release --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw "Windows build failed" }
-          $version = $env:GITHUB_REF_NAME -replace '^windows-v', ''
+          $version = $env:GITHUB_REF_NAME -replace '^v', ''
           New-Item -ItemType Directory -Path dist | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/drops.exe dist/Drops.exe
           $file = Get-Item dist/Drops.exe
@@ -60,32 +60,3 @@ jobs:
           if-no-files-found: error
           compression-level: 0
           overwrite: true
-
-  publish:
-    needs: windows
-    if: github.event_name == 'push' && github.ref_type == 'tag'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    concurrency: release-${{ github.ref }}
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          name: windows-x64
-      - name: Publish standalone Windows executable
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-        run: |
-          sha256sum --check Drops.exe.sha256
-          tag="$GITHUB_REF_NAME"
-          if draft=$(gh release view "$tag" --json isDraft --jq '.isDraft'); then
-            if [[ "$draft" != true ]]; then exit 0; fi
-          else
-            gh release create "$tag" --verify-tag --draft --title "Drops ${tag#windows-v} для Windows x64" \
-              --notes "Скачайте Drops.exe и запустите его. Установка не требуется. У файла нет цифровой подписи издателя, поэтому Windows может показать предупреждение."
-          fi
-          gh release upload "$tag" Drops.exe Drops.exe.sha256 --clobber
-          # Keep the latest release endpoint used by the existing macOS updater.
-          gh release edit "$tag" --draft=false --latest=false
