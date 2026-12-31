@@ -614,6 +614,7 @@ dependencies = [
  "chrono",
  "clap",
  "eframe",
+ "find-msvc-tools",
  "image",
  "reqwest",
  "ring",

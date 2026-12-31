@@ -1,4 +1,5 @@
 // Generate the embedded window icon with: swift scripts/macos-icon.swift assets/drops.png
+// Generate the Windows executable icon with: swift scripts/macos-icon.swift assets/drops.ico
 // The packaging step uses the same drawing for all ten macOS icon records.
 import CoreGraphics
 import Foundation
@@ -90,8 +91,34 @@ func png(_ pixels: Int) -> Data {
     return data as Data
 }
 
+func windowsIcon() -> Data {
+    let sizes = [16, 24, 32, 48, 64, 128, 256]
+    var directory = Data()
+    var images = Data()
+    func append<T: FixedWidthInteger>(_ value: T) {
+        withUnsafeBytes(of: value.littleEndian) { directory.append(contentsOf: $0) }
+    }
+    append(UInt16(0)) // Reserved
+    append(UInt16(1)) // Icon
+    append(UInt16(sizes.count))
+    let firstImage = 6 + 16 * sizes.count
+    for size in sizes {
+        let data = png(size)
+        let dimension = UInt8(size == 256 ? 0 : size)
+        directory.append(contentsOf: [dimension, dimension, 0, 0])
+        append(UInt16(1)) // Planes
+        append(UInt16(32)) // RGBA
+        append(UInt32(data.count))
+        append(UInt32(firstImage + images.count))
+        images.append(data)
+    }
+    return directory + images
+}
+
 if output.pathExtension == "png" {
     try png(512).write(to: output)
+} else if output.pathExtension == "ico" {
+    try windowsIcon().write(to: output)
 } else {
     // Let macOS choose the correct encoding for legacy and Retina representations.
     precondition(output.pathExtension == "iconset")

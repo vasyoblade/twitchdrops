@@ -1,12 +1,12 @@
 # Drops 0.2.11
 
-Приложение для macOS, которое собирает Twitch Drops в фоне без видео и звука. Выберите игру, а Drops подберёт стримера и покажет прогресс по каждой награде.
+Приложение для Windows и macOS, которое собирает Twitch Drops в фоне без видео и звука. Выберите игру, а Drops подберёт стримера и покажет прогресс по каждой награде.
 
-**[Скачать для Mac](https://github.com/vasyoblade/twitchdrops/releases/latest/download/Drops-macOS-universal.dmg)** · Apple Silicon и Intel
+**[Скачать для Windows x64](https://github.com/vasyoblade/twitchdrops/releases/download/windows-v0.2.11/Drops.exe)** · **[Скачать для Mac](https://github.com/vasyoblade/twitchdrops/releases/latest/download/Drops-macOS-universal.dmg)** (Apple Silicon и Intel)
 
 ## Как начать
 
-1. Откройте скачанный файл и перетащите Drops в «Программы». Если macOS заблокирует запуск, [см. инструкцию Apple](https://support.apple.com/ru-ru/guide/mac-help/mh40616/mac).
+1. На Windows запустите **Drops.exe**. Установка не требуется. На Mac откройте скачанный файл и перетащите Drops в «Программы». Если macOS заблокирует запуск, [см. инструкцию Apple](https://support.apple.com/ru-ru/guide/mac-help/mh40616/mac).
 2. Запустите Drops, нажмите **Получить код входа** и введите код на [twitch.tv/activate](https://www.twitch.tv/activate). Никому не передавайте код.
 3. Выберите игру из подсказок и нажмите **Начать фарм**. Если для [кампании](https://www.twitch.tv/drops/campaigns) нужен игровой аккаунт, привяжите его к Twitch.
 
@@ -19,10 +19,12 @@
 - **Забрать за все дни** рядом с заголовком «Награды» — все доступные награды этой игры, включая свёрнутые дни.
 - **Автосбор наград** забирает готовые награды текущего дня.
 
-## Сон и обновления
+## Обновления и сон
+
+На Windows закройте Drops и замените файл **Drops.exe** новой версией из [релизов](https://github.com/vasyoblade/twitchdrops/releases).
 
 **Не давать Mac уснуть** работает во время фарма и ожидания следующего дня только при подключённом питании. Крышку MacBook оставьте открытой.
 
-Нажмите **Проверить** рядом с номером версии. Если доступна новая версия, нажмите **Обновить**. После перезапуска снова нажмите **Начать фарм**.
+На Mac нажмите **Проверить** рядом с номером версии. Если доступна новая версия, нажмите **Обновить**. После перезапуска снова нажмите **Начать фарм**.
 
 > Автоматизация может привести к ограничениям аккаунта. Twitch может не засчитать просмотр. [Условия Twitch](https://legal.twitch.com/ru/legal/terms-of-service/)

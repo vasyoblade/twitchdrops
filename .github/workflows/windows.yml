@@ -1,0 +1,91 @@
+name: Drops for Windows
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+    tags: ['windows-v[0-9]+.[0-9]+.[0-9]+']
+
+permissions:
+  contents: read
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 35
+    env:
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          persist-credentials: false
+
+      - name: Test on Windows x64
+        run: |
+          rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
+          cargo +stable test --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Build and verify Drops.exe
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          cargo +stable build --release --locked --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { throw "Windows build failed" }
+          $version = $env:GITHUB_REF_NAME -replace '^windows-v', ''
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item target/x86_64-pc-windows-msvc/release/drops.exe dist/Drops.exe
+          $file = Get-Item dist/Drops.exe
+          if ($file.VersionInfo.ProductVersion -ne $version -or $file.VersionInfo.ProductName -ne 'Drops') {
+            throw "Unexpected Windows version metadata"
+          }
+          $header = [IO.File]::ReadAllBytes($file.FullName)
+          $pe = [BitConverter]::ToInt32($header, 60)
+          if ([BitConverter]::ToUInt16($header, $pe + 4) -ne 0x8664 -or
+              [BitConverter]::ToUInt16($header, $pe + 92) -ne 2) {
+            throw "Expected a Windows x64 GUI executable"
+          }
+          $process = Start-Process -FilePath $file.FullName -ArgumentList '--version' -Wait -PassThru -RedirectStandardOutput version.txt
+          $actual = (Get-Content -Raw version.txt).Trim()
+          if ($process.ExitCode -ne 0 -or $actual -ne "drops $version") { throw "Unexpected executable version: $actual" }
+          $hash = (Get-FileHash -Algorithm SHA256 $file.FullName).Hash.ToLowerInvariant()
+          Set-Content -Path dist/Drops.exe.sha256 -Value "$hash  Drops.exe`n" -NoNewline -Encoding ascii
+          Write-Output "Verified Drops $version for Windows x64 ($hash)"
+
+      - name: Stage Windows release assets
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6.0.0
+        with:
+          name: windows-x64
+          path: dist/
+          if-no-files-found: error
+          compression-level: 0
+          overwrite: true
+
+  publish:
+    needs: windows
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    concurrency: release-${{ github.ref }}
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
+        with:
+          name: windows-x64
+      - name: Publish standalone Windows executable
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check Drops.exe.sha256
+          tag="$GITHUB_REF_NAME"
+          if draft=$(gh release view "$tag" --json isDraft --jq '.isDraft'); then
+            if [[ "$draft" != true ]]; then exit 0; fi
+          else
+            gh release create "$tag" --verify-tag --draft --title "Drops ${tag#windows-v} для Windows x64" \
+              --notes "Скачайте Drops.exe и запустите его. Установка не требуется. У файла нет цифровой подписи издателя, поэтому Windows может показать предупреждение."
+          fi
+          gh release upload "$tag" Drops.exe Drops.exe.sha256 --clobber
+          # Keep the latest release endpoint used by the existing macOS updater.
+          gh release edit "$tag" --draft=false --latest=false

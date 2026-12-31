@@ -1,3 +1,8 @@
+#![cfg_attr(
+    all(windows, not(debug_assertions), not(test)),
+    windows_subsystem = "windows"
+)]
+
 mod api;
 mod campaign;
 mod engine;
@@ -92,6 +97,52 @@ fn default_dir() -> Result<PathBuf> {
 }
 
 fn main() -> Result<()> {
+    // Explorer launches the GUI without a console. Reuse the caller's console
+    // for command-line invocations, including clap's --help and --version.
+    #[cfg(all(windows, not(debug_assertions), not(test)))]
+    if env::args_os().len() > 1 {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn AttachConsole(process_id: u32) -> i32;
+        }
+        const ATTACH_PARENT_PROCESS: u32 = u32::MAX;
+        // SAFETY: the API takes only a process selector. No console is also valid.
+        unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
+    } else {
+        return run().inspect_err(show_startup_error);
+    }
+    run()
+}
+
+#[cfg(all(windows, not(debug_assertions), not(test)))]
+fn show_startup_error(error: &anyhow::Error) {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MessageBoxW(
+            owner: *mut std::ffi::c_void,
+            text: *const u16,
+            caption: *const u16,
+            flags: u32,
+        ) -> i32;
+    }
+    const MB_ICONERROR: u32 = 0x10;
+    let title: Vec<_> = "Drops".encode_utf16().chain([0]).collect();
+    let message: Vec<_> = format!("Не удалось запустить Drops.\n\n{error:#}")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: both strings are NUL-terminated UTF-16 and live through the call.
+    unsafe {
+        MessageBoxW(
+            std::ptr::null_mut(),
+            message.as_ptr(),
+            title.as_ptr(),
+            MB_ICONERROR,
+        );
+    }
+}
+
+fn run() -> Result<()> {
     let cli = Cli::parse();
     let dir = cli.data_dir.map_or_else(default_dir, Ok)?;
     let mut api = Api::new(
