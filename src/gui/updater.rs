@@ -65,7 +65,7 @@ impl Updater {
                 true,
                 Some(*done as f32 / *total as f32),
             ),
-            State::Verifying => ("Проверяю архив…".into(), true, None),
+            State::Verifying => ("100% · Проверяю архив…".into(), true, Some(1.)),
             State::Installing(_) => ("Устанавливаю…".into(), true, None),
             State::Restarting => ("Перезапускаю…".into(), true, None),
             _ => ("Проверить наличие обновлений".into(), false, None),
@@ -236,7 +236,7 @@ impl Updater {
                 ui.multiply_opacity(opacity);
                 Frame::new()
                     .fill(PANEL)
-                    .stroke(Stroke::new(1., BORDER.lerp_to_gamma(accent, 0.38)))
+                    .stroke(Stroke::new(1.0_f32, BORDER.lerp_to_gamma(accent, 0.38)))
                     .corner_radius(15)
                     .inner_margin(16)
                     .shadow(Shadow {
@@ -331,8 +331,12 @@ fn update_button(
 
     let center = rect.left_center() + vec2(17., 0.);
     let radius = 13.;
-    let stroke = Stroke::new(2.3, LILAC.gamma_multiply(t));
-    painter.circle_stroke(center, radius, Stroke::new(2.3, BORDER.gamma_multiply(t)));
+    let stroke = Stroke::new(2.3_f32, LILAC.gamma_multiply(t));
+    painter.circle_stroke(
+        center,
+        radius,
+        Stroke::new(2.3_f32, BORDER.gamma_multiply(t)),
+    );
     let (start, sweep) = if let Some(fraction) = fraction {
         (-FRAC_PI_2, TAU * fraction.clamp(0., 1.))
     } else {
@@ -359,7 +363,7 @@ fn update_icon(ui: &mut Ui, success: bool, accent: Color32) {
     let center = rect.center();
     let painter = ui.painter();
     painter.circle_filled(center, 17., accent.gamma_multiply(0.14));
-    let stroke = Stroke::new(2.4, accent);
+    let stroke = Stroke::new(2.4_f32, accent);
     let at = |x, y| center + vec2(x, y);
     if success {
         painter.line(vec![at(-7., 0.), at(-2., 5.), at(7., -5.)], stroke);
@@ -428,18 +432,9 @@ mod tests {
         // A quarter turn clockwise, from twelve to three o'clock.
         let end = *arc.last().unwrap();
         assert!(arc[0].x < end.x && arc[0].y < end.y);
-        assert!(
-            frame(
-                &ctx,
-                &mut Updater {
-                    open: true,
-                    state: State::Verifying,
-                    ..Default::default()
-                },
-                1.
-            )
-            .is_empty()
-        );
+        let (label, complete) = render(State::Verifying, 0.75);
+        assert!(label.starts_with("100%"));
+        assert!(complete[0].distance(*complete.last().unwrap()) < 0.01);
     }
 
     fn frame(ctx: &Context, updater: &mut Updater, time: f64) -> Vec<String> {
