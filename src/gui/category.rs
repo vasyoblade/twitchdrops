@@ -6,14 +6,14 @@ use std::{
 };
 
 use eframe::egui::{
-    Align, Context, CursorIcon, FontId, Frame, Image, Key, Layout, Margin, Modifiers, Popup,
-    PopupCloseBehavior, Rect, Response, Sense, Stroke, TextEdit, TextureHandle, Ui, WidgetInfo,
+    Align, Context, CursorIcon, FontId, Id, Key, Layout, Margin, Modifiers, Popup,
+    PopupCloseBehavior, Rect, Response, ScrollArea, Sense, TextEdit, TextureHandle, Ui, WidgetInfo,
     WidgetType, pos2,
     text::{CCursor, CCursorRange, LayoutJob},
     vec2,
 };
 
-use super::{BORDER, Icon, LILAC, MUTED, PANEL, Thumbnails, VIOLET, WHITE, text};
+use super::{BORDER, FAINT, Icon, LILAC, MUTED, Thumbnails, VIOLET, WHITE, text, widgets};
 use crate::search::{Game, Search};
 use crate::{api, twitch};
 
@@ -25,6 +25,7 @@ type Reply = (String, anyhow::Result<Vec<Game>>);
 pub(super) struct CategoryField {
     pub text: String,
     selected: Option<Game>,
+    focus: bool,
     save_path: Option<PathBuf>,
     pub save_failed: bool,
     open: bool,
@@ -56,13 +57,41 @@ impl CategoryField {
             }
         }
         field.save_path = Some(path);
+        field.focus = field.text.is_empty();
         field
     }
 
-    fn select(&mut self, game: Game) {
+    pub fn select(&mut self, game: Game) {
         self.text = game.name.clone();
         self.selected = Some(game);
+        self.open = false;
         self.remember();
+    }
+
+    /// The game picked from a list, unless its name has been edited since.
+    pub fn selected(&self) -> Option<&Game> {
+        self.selected
+            .as_ref()
+            .filter(|game| game.name == self.text.trim())
+    }
+
+    /// The game as it would be started now.
+    pub fn game(&self) -> anyhow::Result<Game> {
+        let slug = twitch::category(&self.target())?;
+        Ok(Game {
+            name: self.text.trim().to_owned(),
+            cover_url: self.selected().and_then(|game| game.cover_url.clone()),
+            slug,
+        })
+    }
+
+    /// Start over with an empty, focused field.
+    pub fn clear(&mut self) {
+        self.text.clear();
+        self.selected = None;
+        self.open = false;
+        self.save_failed = false;
+        self.focus = true;
     }
 
     pub fn confirm(&mut self) -> String {
@@ -200,8 +229,16 @@ impl CategoryField {
         })
     }
 
-    pub fn show(&mut self, ui: &mut Ui, editing: bool, thumbnails: &mut Thumbnails) -> bool {
-        let id = ui.make_persistent_id("game-search");
+    /// The search line. Its suggestions open under `card`, which holds the field.
+    /// Returns whether Enter was pressed to start the game.
+    pub fn show(
+        &mut self,
+        ui: &mut Ui,
+        editing: bool,
+        card: Rect,
+        thumbnails: &mut Thumbnails,
+    ) -> bool {
+        let id = Id::new("game-search");
         if !editing {
             self.open = false;
         }
@@ -217,12 +254,16 @@ impl CategoryField {
             editing,
             TextEdit::singleline(&mut self.text)
                 .id(id)
+                .frame(false)
+                .font(FontId::proportional(16.))
                 .desired_width(f32::INFINITY)
-                .hint_text(text("Игра или ссылка", 14., MUTED))
+                .hint_text(text("Название игры или ссылка", 16., FAINT))
                 .char_limit(200)
                 .margin(Margin {
-                    left: 39,
-                    ..Margin::symmetric(16, 12)
+                    left: 40,
+                    right: 38,
+                    top: 12,
+                    bottom: 12,
                 }),
         );
         Icon::Search.paint(
@@ -231,6 +272,10 @@ impl CategoryField {
             18.,
             if input.has_focus() { LILAC } else { MUTED },
         );
+        if self.focus {
+            self.focus = false;
+            input.request_focus();
+        }
         if input.changed() {
             self.selected = None;
             self.save_failed = false;
@@ -243,22 +288,30 @@ impl CategoryField {
         if submit {
             self.open = false;
         }
+        if editing && !self.text.is_empty() {
+            let spot =
+                Rect::from_center_size(input.rect.right_center() - vec2(20., 0.), vec2(28., 28.));
+            let clear = widgets::inside(ui, spot, widgets::from_left(), |ui| {
+                widgets::icon_button(ui, Icon::Close, "Очистить")
+            });
+            if clear.clicked() {
+                self.clear();
+            }
+        }
         let mut open = self.open;
+        // Scroll a long list instead of letting it slide up over the field.
+        let below = ui.ctx().content_rect().bottom() - card.bottom() - 28.;
+        let height = below.clamp(96., 380.);
         Popup::from_response(&input)
             .open_bool(&mut open)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
-            .frame(
-                Frame::popup(ui.style())
-                    .inner_margin(5)
-                    .corner_radius(17)
-                    .fill(PANEL)
-                    .stroke(Stroke::new(1.0_f32, BORDER)),
-            )
-            .gap(4.)
-            .width(input.rect.width())
+            .frame(widgets::floating(5))
+            .anchor(card)
+            .gap(6.)
+            .width(card.width())
             .layout(Layout::top_down_justified(Align::Min))
             .show(|ui| {
-                ui.set_width(input.rect.width() - 12.);
+                ui.set_width(card.width() - 12.);
                 ui.spacing_mut().item_spacing.y = 2.;
                 if self.games.is_empty() {
                     let label = if self.loading {
@@ -268,28 +321,39 @@ impl CategoryField {
                     } else {
                         "Совпадений нет"
                     };
-                    ui.label(text(label, 14., MUTED));
+                    ui.add_space(4.);
+                    ui.horizontal(|ui| {
+                        ui.add_space(8.);
+                        ui.label(text(label, 14., MUTED));
+                    });
+                    ui.add_space(4.);
                 }
-                for (i, game) in self.games.iter().enumerate() {
-                    let selected = self.highlighted == Some(i);
-                    let duplicate = self
-                        .games
-                        .iter()
-                        .any(|g| g.name == game.name && g.slug != game.slug);
-                    let label = if duplicate {
-                        format!("{} · {}", game.name, game.slug)
-                    } else {
-                        game.name.clone()
-                    };
-                    let cover = game
-                        .cover_url
-                        .as_deref()
-                        .and_then(|url| thumbnails.get(url));
-                    let row = suggestion(ui, &label, cover.as_ref(), selected);
-                    if row.clicked() {
-                        choice = Some(i);
-                    }
-                }
+                // Without a minimum it would stay as low as the line shown while loading.
+                ScrollArea::vertical()
+                    .max_height(height)
+                    .min_scrolled_height(height)
+                    .show(ui, |ui| {
+                        for (i, game) in self.games.iter().enumerate() {
+                            let selected = self.highlighted == Some(i);
+                            let duplicate = self
+                                .games
+                                .iter()
+                                .any(|g| g.name == game.name && g.slug != game.slug);
+                            let label = if duplicate {
+                                format!("{} · {}", game.name, game.slug)
+                            } else {
+                                game.name.clone()
+                            };
+                            let cover = game
+                                .cover_url
+                                .as_deref()
+                                .and_then(|url| thumbnails.get(url));
+                            let row = suggestion(ui, &label, cover.as_ref(), selected);
+                            if row.clicked() {
+                                choice = Some(i);
+                            }
+                        }
+                    });
             });
         self.open = open || (self.open && input.clicked());
         if let Some(game) = choice.and_then(|i| self.games.get(i)).cloned() {
@@ -311,37 +375,18 @@ impl CategoryField {
 
 fn suggestion(ui: &mut Ui, title: &str, cover: Option<&TextureHandle>, selected: bool) -> Response {
     // Keep the hit area and text still when artwork arrives or is unavailable.
-    let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 44.), Sense::click());
+    let (rect, row) = ui.allocate_exact_size(vec2(ui.available_width(), 46.), Sense::click());
     row.widget_info(|| WidgetInfo::selected(WidgetType::Button, ui.is_enabled(), selected, title));
     if selected || row.hovered() || row.has_focus() {
         let fill = if selected {
-            VIOLET.gamma_multiply(0.25)
+            VIOLET.gamma_multiply(0.3)
         } else {
             BORDER
         };
-        ui.painter().rect_filled(rect, 11, fill);
+        ui.painter().rect_filled(rect, 9, fill);
     }
-    let art = Rect::from_min_size(rect.min + vec2(6., 4.), vec2(27., 36.));
-    if let Some(texture) = cover {
-        Image::from_texture(texture)
-            .corner_radius(4)
-            .paint_at(ui, art);
-    } else {
-        let c = art.center();
-        ui.painter()
-            .rect_filled(art, 4, PANEL.lerp_to_gamma(MUTED, 0.15));
-        ui.painter().circle_filled(c + vec2(4., -4.), 2., MUTED);
-        ui.painter().line(
-            vec![
-                c + vec2(-8., 5.),
-                c + vec2(-3., -1.),
-                c + vec2(1., 3.),
-                c + vec2(4., 1.),
-                c + vec2(8., 5.),
-            ],
-            Stroke::new(1.3_f32, MUTED),
-        );
-    }
+    let art = Rect::from_min_size(rect.min + vec2(6., 5.), vec2(27., 36.));
+    widgets::cover(ui, art, cover, title, 4);
     let left = art.right() + 9.;
     let color = if selected { LILAC } else { WHITE };
     let mut job = LayoutJob::simple(
@@ -352,16 +397,21 @@ fn suggestion(ui: &mut Ui, title: &str, cover: Option<&TextureHandle>, selected:
     );
     job.wrap.max_rows = 2;
     let label = ui.fonts_mut(|f| f.layout_job(job));
+    let elided = label.elided;
     let origin = pos2(left, rect.center().y - label.size().y / 2.);
     ui.painter().galley(origin, label, color);
-    row.on_hover_cursor(CursorIcon::PointingHand)
-        .on_hover_text(title)
+    let row = row.on_hover_cursor(CursorIcon::PointingHand);
+    if elided {
+        row.on_hover_text(title)
+    } else {
+        row
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::{CentralPanel, ColorImage, Pos2, RawInput, Shape, TextureOptions};
+    use eframe::egui::{CentralPanel, ColorImage, Frame, Pos2, RawInput, Shape, TextureOptions};
 
     #[test]
     fn suggestions_keep_titles_aligned_and_paint_the_cover() {
@@ -387,6 +437,11 @@ mod tests {
         let mut titles = 0;
         for shape in &frame.shapes {
             if let Shape::Text(t) = &shape.shape {
+                // A game without art shows its first letter instead.
+                if t.galley.text() == "E" {
+                    assert!(t.pos.x < 40.);
+                    continue;
+                }
                 titles += 1;
                 assert!(t.pos.x >= 40. && t.pos.x + t.galley.size().x <= 202.);
                 assert!(!t.galley.elided);

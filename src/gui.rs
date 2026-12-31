@@ -6,36 +6,48 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Button, Color32, Context, FontFamily, FontId, Frame, Label, Margin, RichText, Sense,
-    Stroke, Ui, vec2,
+    self, Color32, Context, FontFamily, FontId, Frame, Id, Key, Modifiers, Popup, Rect, RichText,
+    ScrollArea, Shadow, Stroke, Ui, UiBuilder, Vec2, emath::easing, pos2, vec2,
 };
+use serde::{Deserialize, Serialize};
 
 mod category;
+mod composer;
+mod games;
 mod icon;
+mod login;
 mod rewards;
 mod session;
+mod settings;
 mod sidebar;
 mod thumbnails;
 #[cfg(any(target_os = "macos", windows))]
 mod updater;
+mod widgets;
+mod window;
+use crate::api;
 use crate::engine::{Command, Engine, Snapshot};
 use crate::search::Search;
 use category::CategoryField;
+use games::Games;
 use icon::Icon;
 use thumbnails::Thumbnails;
+use window::Strip;
 
 const BG: Color32 = Color32::from_rgb(23, 23, 30);
-const SIDEBAR: Color32 = Color32::from_rgb(15, 15, 21);
-const PANEL: Color32 = Color32::from_rgb(32, 32, 42);
-const RAISED: Color32 = Color32::from_rgb(42, 42, 54);
-const BORDER: Color32 = Color32::from_rgb(58, 58, 72);
+const SIDEBAR: Color32 = Color32::from_rgb(34, 34, 45);
+const PANEL: Color32 = Color32::from_rgb(31, 31, 40);
+const RAISED: Color32 = Color32::from_rgb(45, 45, 58);
+const BORDER: Color32 = Color32::from_rgb(62, 62, 77);
+const LINE: Color32 = Color32::from_rgb(46, 46, 59);
 const WHITE: Color32 = Color32::from_rgb(246, 246, 253);
 const MUTED: Color32 = Color32::from_rgb(175, 175, 195);
+const FAINT: Color32 = Color32::from_rgb(142, 142, 163);
 const VIOLET: Color32 = Color32::from_rgb(132, 74, 240);
 const LILAC: Color32 = Color32::from_rgb(190, 168, 255);
 const GREEN: Color32 = Color32::from_rgb(90, 222, 183);
 const CORAL: Color32 = Color32::from_rgb(255, 142, 162);
-const VERSION_LABEL: &str = concat!("Версия ", env!("CARGO_PKG_VERSION"));
+const VERSION: &str = env!("CARGO_PKG_VERSION");
 const ICON_PNG: &[u8] = include_bytes!("../assets/drops.png");
 
 pub fn run(
@@ -47,10 +59,12 @@ pub fn run(
 ) -> anyhow::Result<()> {
     let icon = Arc::new(eframe::icon_data::from_png_bytes(ICON_PNG)?);
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_icon(icon.clone())
-            .with_inner_size([960., 730.])
-            .with_min_inner_size([780., 600.]),
+        viewport: window::viewport(
+            egui::ViewportBuilder::default()
+                .with_icon(icon.clone())
+                .with_inner_size([960., 730.])
+                .with_min_inner_size([780., 600.]),
+        ),
         ..Default::default()
     };
     eframe::run_native(
@@ -58,67 +72,127 @@ pub fn run(
         options,
         Box::new(move |cc| {
             configure(&cc.egui_ctx);
+            // The page is always dark, so the window around it should be too.
+            let theme = egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark);
+            cc.egui_ctx.send_viewport_cmd(theme);
+            #[cfg(windows)]
+            window::shadow(cc);
+            let path = category_path.with_file_name("interface.json");
             #[cfg(target_os = "macos")]
             let sleep_path = category_path.with_file_name("keep-awake.json");
+            let mut view = View {
+                category: CategoryField::restore(category_path, initial_category),
+                #[cfg(target_os = "macos")]
+                keep_awake: load(&sleep_path).unwrap_or(false),
+                ..View::new(&cc.egui_ctx, &icon)
+            };
+            view.restore(load(&path));
+            view.claim |= auto_claim;
             Ok(Box::new(App {
                 engine,
                 search,
-                view: View {
-                    category: CategoryField::restore(category_path, initial_category),
-                    claim: auto_claim,
-                    #[cfg(target_os = "macos")]
-                    keep_awake: std::fs::read(&sleep_path)
-                        .ok()
-                        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-                        .unwrap_or(false),
-                    ..View::new(&cc.egui_ctx, &icon)
-                },
+                saved: view.saved(),
+                view,
+                path,
                 #[cfg(target_os = "macos")]
                 sleep_path,
+                #[cfg(target_os = "macos")]
+                toolbar: window::Toolbar::attach(cc),
             }))
         }),
     )
     .map_err(|e| anyhow::anyhow!("Не удалось открыть окно Drops. {e}"))
 }
 
+fn load<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+}
+
+/// Kept between launches in `interface.json`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+struct Saved {
+    auto_claim: bool,
+    sidebar: bool,
+    games: Vec<games::Entry>,
+}
+
+impl Default for Saved {
+    fn default() -> Self {
+        Self {
+            auto_claim: false,
+            sidebar: true,
+            games: Vec::new(),
+        }
+    }
+}
+
 struct App {
     engine: Engine,
     search: Search,
     view: View,
+    saved: Saved,
+    path: PathBuf,
     #[cfg(target_os = "macos")]
     sleep_path: PathBuf,
+    #[cfg(target_os = "macos")]
+    toolbar: Option<window::Toolbar>,
+}
+
+impl App {
+    fn send(&mut self, command: Command, running: bool) {
+        match command {
+            Command::Start { .. } => {
+                // Interrupt the previous game first. Otherwise the switch would
+                // wait until all of its pending requests are done.
+                if running {
+                    self.engine.send(Command::Stop);
+                }
+                self.view.thumbnails.bytes = 0;
+                #[cfg(target_os = "macos")]
+                self.engine.keep_awake(self.view.keep_awake);
+            }
+            Command::Login | Command::Logout => self.view.thumbnails = Thumbnails::default(),
+            _ => {}
+        }
+        self.engine.send(command);
+    }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &Context, _: &mut eframe::Frame) {
-        let snapshot = self.engine.snapshot();
         #[cfg(target_os = "macos")]
-        let previous = self.view.keep_awake;
+        if let Some(toolbar) = &mut self.toolbar {
+            toolbar.sync(ctx.input(|i| i.viewport().fullscreen.unwrap_or(false)));
+        }
+        let snapshot = self.engine.snapshot();
+        let claim = self.view.claim;
+        #[cfg(target_os = "macos")]
+        let awake = self.view.keep_awake;
         let action = self.view.show(ctx, &snapshot);
         #[cfg(target_os = "macos")]
-        {
-            if previous != self.view.keep_awake {
-                self.view.sleep_save_failed =
-                    crate::api::save_json(&self.sleep_path, &self.view.keep_awake).is_err();
-            }
-            if previous != self.view.keep_awake || matches!(action, Some(Command::Start { .. })) {
-                self.engine.keep_awake(self.view.keep_awake);
-            }
+        if awake != self.view.keep_awake {
+            self.view.sleep_save_failed =
+                api::save_json(&self.sleep_path, &self.view.keep_awake).is_err();
+            self.engine.keep_awake(self.view.keep_awake);
+        }
+        if claim != self.view.claim && snapshot.running {
+            self.engine.send(Command::AutoClaim(self.view.claim));
+        }
+        let saved = self.view.saved();
+        if saved != self.saved {
+            self.view.save_failed = api::save_json(&self.path, &saved).is_err();
+            self.saved = saved;
         }
         #[cfg(any(target_os = "macos", windows))]
         self.view.updater.show(ctx);
         if let Some(command) = action {
-            if matches!(
-                command,
-                Command::Start { .. } | Command::Login | Command::Logout
-            ) {
-                self.view.thumbnails = Thumbnails::default();
-            }
-            self.engine.send(command);
+            self.send(command, snapshot.running);
             ctx.request_repaint();
         }
         self.view.thumbnails.poll(ctx, &self.search.http);
         self.view.category.poll(ctx, &self.search);
+        self.view.games.poll(ctx, &self.search);
         ctx.request_repaint_after(Duration::from_millis(500));
     }
 }
@@ -153,21 +227,34 @@ fn configure(ctx: &Context) {
         style.spacing.interact_size.y = 26.;
         style.spacing.icon_width = 18.;
         style.spacing.icon_spacing = 8.;
+        style.spacing.menu_margin = 9.into();
         style
             .text_styles
-            .insert(egui::TextStyle::Body, FontId::proportional(15.));
+            .insert(egui::TextStyle::Body, FontId::proportional(14.));
         style
             .text_styles
             .insert(egui::TextStyle::Button, heading_font(14.));
-        style.visuals.override_text_color = Some(WHITE);
-        style.visuals.weak_text_color = Some(MUTED);
-        style.visuals.panel_fill = BG;
-        style.visuals.text_edit_bg_color = Some(RAISED);
-        style.visuals.hyperlink_color = LILAC;
-        style.visuals.selection.bg_fill = VIOLET;
-        style.visuals.selection.stroke = Stroke::new(1.5_f32, LILAC);
-        style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
-        let widgets = &mut style.visuals.widgets;
+        // Labels are part of the controls here. Only errors are worth copying.
+        style.interaction.selectable_labels = false;
+        let visuals = &mut style.visuals;
+        visuals.override_text_color = Some(WHITE);
+        visuals.weak_text_color = Some(MUTED);
+        visuals.panel_fill = BG;
+        visuals.window_fill = RAISED;
+        visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
+        visuals.menu_corner_radius = 10.into();
+        visuals.popup_shadow = Shadow {
+            offset: [0, 6],
+            blur: 20,
+            spread: 0,
+            color: Color32::from_black_alpha(90),
+        };
+        visuals.text_edit_bg_color = Some(RAISED);
+        visuals.hyperlink_color = LILAC;
+        visuals.selection.bg_fill = VIOLET;
+        visuals.selection.stroke = Stroke::new(1.5_f32, LILAC);
+        visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
+        let widgets = &mut visuals.widgets;
         widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
         widgets.inactive.bg_stroke = Stroke::NONE;
         widgets.inactive.weak_bg_fill = RAISED;
@@ -180,7 +267,7 @@ fn configure(ctx: &Context) {
             &mut widgets.hovered,
             &mut widgets.active,
         ] {
-            widget.corner_radius = 24.into();
+            widget.corner_radius = 9.into();
             widget.expansion = 0.;
             widget.fg_stroke = Stroke::new(1.8_f32, WHITE);
         }
@@ -203,44 +290,38 @@ fn title(s: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(s).font(heading_font(size)).color(color)
 }
 
-fn primary(label: &str, width: f32) -> Button<'static> {
-    Button::new(title(label, 15., Color32::WHITE))
-        .fill(VIOLET)
-        .min_size(vec2(width, 42.))
-        .corner_radius(22)
+/// How a shortcut is written on this system.
+fn shortcut(key: &str) -> String {
+    if cfg!(target_os = "macos") {
+        format!("⌘{key}")
+    } else {
+        format!("Ctrl+{key}")
+    }
 }
 
-fn version_label(ui: &mut Ui) {
-    let response = ui
-        .add(Label::new(text(VERSION_LABEL, 13., MUTED)).sense(Sense::click()))
-        .on_hover_text("О Drops и лицензия шрифта");
-    egui::Popup::from_toggle_button_response(&response)
-        .width(380.)
-        .show(|ui| {
-            ui.label(title(
-                concat!("Drops ", env!("CARGO_PKG_VERSION")),
-                17.,
-                WHITE,
-            ));
-            ui.hyperlink_to("Шрифт Inter", "https://rsms.me/inter/");
-            egui::ScrollArea::vertical()
-                .max_height(250.)
-                .show(ui, |ui| {
-                    ui.label(text(
-                        include_str!("../assets/inter/LICENSE.txt"),
-                        13.,
-                        MUTED,
-                    ));
-                });
-        });
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Page {
+    New,
+    Session,
+    Settings,
 }
 
 struct View {
     brand: egui::TextureHandle,
+    page: Page,
+    /// Slug of the game started last. The engine may still be catching up.
+    active: Option<String>,
+    sidebar: bool,
     category: CategoryField,
+    games: Games,
     thumbnails: Thumbnails,
     claim: bool,
     copied: Option<Instant>,
+    /// Input that can't be started and the reason.
+    problem: Option<(String, String)>,
+    /// A field or a menu was in use, so Esc belongs to it.
+    engaged: bool,
+    save_failed: bool,
     #[cfg(target_os = "macos")]
     keep_awake: bool,
     #[cfg(target_os = "macos")]
@@ -259,10 +340,17 @@ impl View {
         );
         Self {
             brand,
+            page: Page::New,
+            active: None,
+            sidebar: true,
             category: CategoryField::default(),
+            games: Games::default(),
             thumbnails: Thumbnails::default(),
             claim: false,
             copied: None,
+            problem: None,
+            engaged: false,
+            save_failed: false,
             #[cfg(target_os = "macos")]
             keep_awake: false,
             #[cfg(target_os = "macos")]
@@ -272,165 +360,232 @@ impl View {
         }
     }
 
-    fn brand(&self, ui: &mut Ui, size: f32) {
-        let (rect, _) = ui.allocate_exact_size(vec2(size, size), Sense::hover());
-        // Let the app icon's transparent margins extend into the existing spacing.
-        egui::Image::from_texture(&self.brand).paint_at(ui, rect.expand(size * 0.1));
+    fn restore(&mut self, saved: Option<Saved>) {
+        let first = saved.is_none();
+        let saved = saved.unwrap_or_default();
+        self.claim = saved.auto_claim;
+        self.sidebar = saved.sidebar;
+        self.games = Games::restore(saved.games);
+        // Older versions remembered only the last game.
+        if first && let Some(game) = self.category.selected() {
+            self.games.add(game.clone());
+        }
+    }
+
+    fn saved(&self) -> Saved {
+        Saved {
+            auto_claim: self.claim,
+            sidebar: self.sidebar,
+            games: self.games.list.clone(),
+        }
+    }
+
+    fn brand(&self, ui: &Ui, center: egui::Pos2, size: f32) {
+        // The icon has transparent margins of its own.
+        let rect = Rect::from_center_size(center, Vec2::splat(size * 1.2));
+        egui::Image::from_texture(&self.brand).paint_at(ui, rect);
+    }
+
+    fn new_game(&mut self) {
+        self.page = Page::New;
+        self.category.clear();
     }
 
     fn show(&mut self, ctx: &Context, state: &Snapshot) -> Option<Command> {
+        let strip = Strip::new(ctx);
+        let signed_in = state.account.is_some() && state.device_code.is_none();
+        if signed_in {
+            self.keys(ctx);
+        } else {
+            self.active = None;
+            self.page = Page::New;
+        }
         let mut action = None;
-        egui::SidePanel::left("controls")
-            .resizable(false)
-            .exact_width(274.)
-            .frame(
-                Frame::new()
-                    .fill(SIDEBAR)
-                    .inner_margin(Margin::symmetric(15, 18)),
-            )
-            .show(ctx, |ui| {
-                ui.visuals_mut().disabled_alpha = 0.74;
-                let height = (ui.available_height() - 32. - ui.spacing().item_spacing.y).max(0.);
-                ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
-                    egui::ScrollArea::vertical()
-                        .id_salt("settings")
-                        .auto_shrink([false, false])
-                        .show(ui, |ui| action = self.controls(ui, state));
-                });
-                #[cfg(any(target_os = "macos", windows))]
-                self.updater.footer(ui);
-                #[cfg(not(any(target_os = "macos", windows)))]
-                version_label(ui);
-            });
-
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG).inner_margin(24))
+            .frame(Frame::new().fill(BG))
             .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if let Some(error) = &state.error {
-                            Frame::new()
-                                .inner_margin(14)
-                                .fill(Color32::from_rgb(57, 33, 46))
-                                .corner_radius(9)
-                                .show(ui, |ui| {
-                                    ui.set_min_width(ui.available_width());
-                                    ui.label(text(error, 14., CORAL));
-                                });
-                            ui.add_space(8.);
-                        }
-
-                        if state.account.is_none() || state.device_code.is_some() {
-                            action = self.login(ui, state).or(action.take());
-                        } else {
-                            action = dashboard(ui, state, &mut self.thumbnails).or(action.take());
-                        }
+                let area = ui.max_rect();
+                action = if signed_in {
+                    // Don't show the previous game's rewards under the new title
+                    // while the engine is finishing its last request.
+                    let starting = self.active.as_ref().is_some_and(|slug| {
+                        *slug != state.slug && (state.running || state.error.is_none())
                     });
+                    if starting {
+                        let state = Snapshot {
+                            account: state.account.clone(),
+                            running: true,
+                            status: "Запускаю фарм…".into(),
+                            ..Default::default()
+                        };
+                        self.pages(ui, strip, &state)
+                    } else {
+                        self.pages(ui, strip, state)
+                    }
+                } else {
+                    self.login(ui, strip, state)
+                };
+                window::captions(ui, area);
+                window::borders(ui, area);
             });
+        self.engaged = ctx.memory(|m| m.focused().is_some()) || Popup::is_any_open(ctx);
         action
     }
 
-    fn login(&mut self, ui: &mut Ui, state: &Snapshot) -> Option<Command> {
+    fn keys(&mut self, ctx: &Context) {
+        let pressed = |modifiers, key| ctx.input_mut(|i| i.consume_key(modifiers, key));
+        if pressed(Modifiers::COMMAND, Key::K) {
+            self.new_game();
+        }
+        if pressed(Modifiers::COMMAND, Key::Comma) {
+            self.page = Page::Settings;
+        }
+        if pressed(Modifiers::COMMAND, Key::B) {
+            self.sidebar = !self.sidebar;
+        }
+        if !self.engaged && self.page != Page::Session && pressed(Modifiers::NONE, Key::Escape) {
+            self.page = if self.active.is_some() {
+                Page::Session
+            } else {
+                Page::New
+            };
+        }
+    }
+
+    /// The sidebar slides over the edge of the page, and the button for it stays put.
+    fn pages(&mut self, ui: &mut Ui, strip: Strip, state: &Snapshot) -> Option<Command> {
+        let area = ui.max_rect();
+        let shown = ui.ctx().animate_bool_with_time_and_easing(
+            Id::new("sidebar"),
+            self.sidebar,
+            0.2,
+            easing::cubic_out,
+        );
+        let edge = area.left() + sidebar::WIDTH * shown;
+        let main = Rect::from_min_max(pos2(edge, area.top()), area.max);
+        let mut action = {
+            let mut ui = ui.new_child(UiBuilder::new().id_salt("page").max_rect(main));
+            ui.shrink_clip_rect(main);
+            self.page(&mut ui, strip, state)
+        };
+        if shown > 0. {
+            let side = Rect::from_min_max(
+                pos2(edge - sidebar::WIDTH, area.top()),
+                pos2(edge, area.bottom()),
+            );
+            let mut ui = ui.new_child(UiBuilder::new().id_salt("sidebar").max_rect(side));
+            ui.shrink_clip_rect(side);
+            action = self.sidebar(&mut ui, strip, state).or(action);
+        }
+        let spot = Rect::from_center_size(
+            area.left_top() + vec2(strip.leading + 14., strip.center),
+            Vec2::splat(28.),
+        );
+        let label = if self.sidebar {
+            "Скрыть боковую панель"
+        } else {
+            "Показать боковую панель"
+        };
+        let toggle = widgets::inside(ui, spot, widgets::from_left(), |ui| {
+            widgets::icon_button(ui, Icon::Sidebar, &format!("{label}  {}", shortcut("B")))
+        });
+        if toggle.clicked() {
+            self.sidebar = !self.sidebar;
+        }
+        action
+    }
+
+    fn page(&mut self, ui: &mut Ui, strip: Strip, state: &Snapshot) -> Option<Command> {
+        let area = ui.max_rect();
+        let (bar, body) = area.split_top_bottom_at_y(area.top() + strip.height);
+        window::drag(ui, bar);
+        if self.page == Page::Session && self.active.is_none() {
+            self.page = Page::New;
+        }
         let mut action = None;
-        let height = if state.busy { 410. } else { 290. };
-        ui.add_space(((ui.available_height() - height) * 0.5).max(0.));
-        ui.vertical_centered(|ui| {
-            let center = ui.available_rect_before_wrap().center_top() + vec2(0., 48.);
-            let painter = ui.painter();
-            for i in 0..18 {
-                let radius = 40. + i as f32 * 2.5;
-                painter.circle_filled(center, radius, VIOLET.gamma_multiply(0.012));
-            }
-            for (x, y, r) in [
-                (-58., -13., 5.),
-                (-49., 27., 2.),
-                (50., -30., 3.),
-                (62., 9., 5.),
-            ] {
-                let c = center + vec2(x, y);
-                for d in [vec2(r, 0.), vec2(0., r)] {
-                    painter.line_segment([c - d, c + d], Stroke::new(1.5_f32, LILAC));
-                }
-            }
-            ui.add_space(14.);
-            self.brand(ui, 68.);
-            ui.add_space(10.);
-            if let Some(code) = &state.device_code {
-                ui.label(title("Вход по коду Twitch TV", 26., WHITE));
-                ui.label(text(
-                    "Введите этот код на twitch.tv/activate с любого устройства.",
-                    15.,
-                    MUTED,
-                ));
-                ui.label(text(
-                    "Подтверждайте только код, который запросили сами.",
-                    14.,
-                    LILAC,
-                ));
-                ui.add_space(10.);
-                Frame::new()
-                    .fill(PANEL.lerp_to_gamma(VIOLET, 0.12))
-                    .stroke(Stroke::new(1.0_f32, BORDER.lerp_to_gamma(VIOLET, 0.35)))
-                    .corner_radius(14)
-                    .inner_margin(Margin::symmetric(22, 12))
-                    .show(ui, |ui| {
-                        ui.label(text(code, 30., LILAC).monospace().extra_letter_spacing(3.));
+        if self.page == Page::Session {
+            // Stay clear of the sidebar button and the window buttons.
+            let left =
+                (area.left() + 24.).max(ui.ctx().content_rect().left() + strip.leading + 40.);
+            let right = bar.right() - (strip.trailing + 12.).max(24.);
+            let y = bar.top() + strip.center;
+            let bar = Rect::from_min_max(pos2(left, y - 16.), pos2(right, y + 16.));
+            action = widgets::inside(ui, bar, widgets::from_right(), |ui| {
+                self.session_bar(ui, state)
+            });
+        }
+        let page = self.page;
+        ui.scope_builder(UiBuilder::new().id_salt(page as u8).max_rect(body), |ui| {
+            let scroll = ScrollArea::vertical()
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let width: f32 = match page {
+                        Page::New => 560.,
+                        Page::Session => 780.,
+                        Page::Settings => 640.,
+                    };
+                    let width = width.min(ui.available_width() - 48.);
+                    let column = Rect::from_center_size(
+                        ui.max_rect().center(),
+                        vec2(width, ui.max_rect().height()),
+                    );
+                    let next = ui.scope_builder(UiBuilder::new().max_rect(column), |ui| {
+                        let next = match page {
+                            Page::New => self.composer(ui, state),
+                            Page::Session => self.session(ui, state),
+                            Page::Settings => self.settings(ui, state),
+                        };
+                        ui.add_space(28.);
+                        next
                     });
-                let copied = self
-                    .copied
-                    .is_some_and(|t| t.elapsed() < Duration::from_secs(2));
-                if ui
-                    .button(if copied {
-                        "Код скопирован"
-                    } else {
-                        "Скопировать код"
-                    })
-                    .clicked()
-                {
-                    ui.ctx().copy_text(code.to_owned());
-                    self.copied = Some(Instant::now());
-                }
-                ui.add_space(6.);
-                if ui.add(primary("Открыть Twitch", 192.)).clicked() {
-                    ui.ctx()
-                        .open_url(egui::OpenUrl::new_tab("https://www.twitch.tv/activate"));
-                }
-            } else if !state.busy {
-                ui.label(title("Подключите Twitch", 27., WHITE));
-                ui.label(text(
-                    "Войдите по коду, чтобы следить за прогрессом наград.",
-                    15.,
-                    MUTED,
-                ));
-                ui.add_space(10.);
-                if ui.add(primary("Получить код входа", 202.)).clicked() {
-                    self.copied = None;
-                    action = Some(Command::Login);
-                }
-                ui.add_space(8.);
-                ui.label(text(
-                    "Автоматизация может привести к ограничению аккаунта.",
-                    13.,
-                    MUTED,
-                ));
-                ui.hyperlink_to(
-                    "Условия Twitch",
-                    "https://legal.twitch.com/ru/legal/terms-of-service/",
-                );
-            }
-            if state.busy {
-                if state.device_code.is_none() {
-                    ui.spinner();
-                }
-                ui.label(text(&state.status, 14., MUTED));
-                if ui.add(Button::new("Отмена").frame(false)).clicked() {
-                    action = Some(Command::Stop);
-                }
+                    action = next.inner.or(action.take());
+                });
+            // Without a line the page would look cut off under the strip.
+            if scroll.state.offset.y > 0. {
+                let line = Stroke::new(1.0_f32, LINE);
+                ui.painter().hline(body.x_range(), body.top() + 0.5, line);
             }
         });
         action
     }
+}
+
+/// A block in the middle of the page, or from its top when the window is too low.
+fn middle<R>(ui: &mut Ui, add: impl FnOnce(&mut Ui) -> R) -> R {
+    let id = ui.id().with("middle");
+    let height = ui.data(|d| d.get_temp(id)).unwrap_or(0_f32);
+    ui.add_space(((ui.available_height() - height) * 0.4).max(0.));
+    let block = ui.scope(add);
+    let measured = block.response.rect.height();
+    if (measured - height).abs() > 0.5 {
+        ui.data_mut(|d| d.insert_temp(id, measured));
+        ui.ctx()
+            .request_discard("The height of the page has changed");
+    }
+    block.inner
+}
+
+/// An error in a tinted box. Its text can be selected to look it up.
+fn alert(ui: &mut Ui, message: &str) {
+    Frame::new()
+        .inner_margin(egui::Margin::symmetric(14, 12))
+        .fill(BG.lerp_to_gamma(CORAL, 0.13))
+        .corner_radius(12)
+        .show(ui, |ui| {
+            ui.horizontal_top(|ui| {
+                let (slot, _) = ui.allocate_exact_size(Vec2::splat(18.), egui::Sense::hover());
+                Icon::Alert.paint(ui.painter(), slot.center(), 17., CORAL);
+                let width = ui.available_width();
+                ui.vertical(|ui| {
+                    ui.set_width(width);
+                    ui.add(
+                        egui::Label::new(text(message, 13.5, CORAL))
+                            .selectable(true)
+                            .wrap(),
+                    );
+                });
+            });
+        });
 }
 
 fn traffic(bytes: u64) -> String {
@@ -474,73 +629,297 @@ fn check_times(state: &Snapshot, now: SystemTime) -> (String, Option<String>) {
     (last, next)
 }
 
-fn dashboard(ui: &mut Ui, state: &Snapshot, thumbnails: &mut Thumbnails) -> Option<Command> {
-    session::show(ui, state, thumbnails.bytes);
-    ui.add_space(16.);
-    rewards::show(ui, state, thumbnails)
+/// Draws and clicks through the interface without a window.
+#[cfg(test)]
+mod probe {
+    use super::*;
+    use eframe::egui::{Event, FullOutput, PointerButton, Pos2, RawInput, Shape};
+
+    pub(super) struct Probe {
+        pub ctx: Context,
+        size: Vec2,
+        time: f64,
+    }
+
+    impl Probe {
+        pub fn new(width: f32, height: f32) -> Self {
+            let ctx = Context::default();
+            configure(&ctx);
+            Self {
+                ctx,
+                size: vec2(width, height),
+                time: 0.,
+            }
+        }
+
+        pub fn frame(&mut self, events: Vec<Event>, draw: impl FnMut(&Context)) -> FullOutput {
+            // Longer than any animation.
+            self.time += 1.;
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, self.size)),
+                time: Some(self.time),
+                events,
+                ..Default::default()
+            };
+            self.ctx.run(input, draw)
+        }
+
+        /// Press the only control with this text.
+        pub fn click(&mut self, label: &str, mut draw: impl FnMut(&Context)) {
+            let output = self.frame(vec![], &mut draw);
+            let found = labels(&output, label);
+            assert_eq!(found.len(), 1, "{label}: {found:?}");
+            self.frame(click(found[0].center()), &mut draw);
+        }
+    }
+
+    pub(super) fn labels(output: &FullOutput, label: &str) -> Vec<Rect> {
+        let visible = |s: &egui::epaint::ClippedShape| match &s.shape {
+            Shape::Text(t) if t.galley.text() == label => Some(t.visual_bounding_rect()),
+            _ => None,
+        };
+        output.shapes.iter().filter_map(visible).collect()
+    }
+
+    pub(super) fn click(pos: Pos2) -> Vec<Event> {
+        let button = |pressed| Event::PointerButton {
+            pos,
+            pressed,
+            button: PointerButton::Primary,
+            modifiers: Modifiers::NONE,
+        };
+        vec![Event::PointerMoved(pos), button(true), button(false)]
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use super::{
+        probe::{Probe, labels},
+        *,
+    };
     use crate::campaign::{Day, Period, Window};
     use crate::engine::Reward;
+    use crate::search::Game;
 
-    #[test]
-    fn sidebar_controls_work_at_minimum_window_size() {
-        use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
-        let ctx = Context::default();
-        configure(&ctx);
-        let mut view = View::new(&ctx, &eframe::icon_data::from_png_bytes(ICON_PNG).unwrap());
-        view.category.text = "Escape from Tarkov".into();
-        let mut state = Snapshot {
+    fn view(probe: &Probe) -> View {
+        let icon = eframe::icon_data::from_png_bytes(ICON_PNG).unwrap();
+        assert_eq!((icon.width, icon.height), (512, 512));
+        assert_eq!(icon.rgba[3], 0);
+        View::new(&probe.ctx, &icon)
+    }
+
+    fn signed_in() -> Snapshot {
+        Snapshot {
             account: Some("a_long_twitch_username".into()),
             ..Default::default()
-        };
-        let mut frame = |state: &Snapshot, events| {
-            let mut action = None;
-            let out = ctx.run(
-                RawInput {
-                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780., 600.))),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| action = view.show(ctx, state),
-            );
-            (out, action)
-        };
-        let mut click = |state: &Snapshot, label: &str| {
-            let (out, _) = frame(state, vec![]);
-            let pos = out
-                .shapes
-                .iter()
-                .find_map(|s| match &s.shape {
-                    Shape::Text(t) if t.galley.text() == label => {
-                        Some(t.visual_bounding_rect().center())
-                    }
-                    _ => None,
-                })
-                .expect("missing control");
-            let button = |pressed| Event::PointerButton {
-                pos,
-                pressed,
-                button: PointerButton::Primary,
-                modifiers: Default::default(),
-            };
-            frame(
-                state,
-                vec![Event::PointerMoved(pos), button(true), button(false)],
-            )
-            .1
-        };
-        assert!(click(&state, "Автосбор наград").is_none());
-        assert!(
-            matches!(click(&state, "Начать фарм"), Some(Command::Start { category, claim: true }) if category == "Escape from Tarkov")
-        );
-        state.running = true;
-        assert!(click(&state, "Автосбор наград").is_none());
-        assert!(matches!(click(&state, "Остановить"), Some(Command::Stop)));
+        }
+    }
+
+    fn running(slug: &str) -> Snapshot {
+        Snapshot {
+            running: true,
+            slug: slug.into(),
+            updated: Some(SystemTime::now()),
+            ..signed_in()
+        }
+    }
+
+    fn click(probe: &mut Probe, view: &mut View, state: &Snapshot, label: &str) -> Option<Command> {
+        let mut action = None;
+        probe.click(label, |ctx| {
+            action = view.show(ctx, state).or(action.take())
+        });
+        action
+    }
+
+    #[test]
+    fn a_game_can_be_started_switched_and_stopped_at_minimum_window_size() {
+        let mut probe = Probe::new(780., 600.);
+        let mut view = view(&probe);
+        let probe = &mut probe;
+        view.category.text = "Escape from Tarkov".into();
+        assert!(click(probe, &mut view, &signed_in(), "Автосбор").is_none());
         assert!(view.claim);
+        let started = click(probe, &mut view, &signed_in(), "Начать фарм");
+        assert!(
+            matches!(started, Some(Command::Start { category, claim: true }) if category == "Escape from Tarkov")
+        );
+        assert_eq!(view.page, Page::Session);
+        assert_eq!(view.games.list[0].slug, "escape-from-tarkov");
+
+        let state = running("escape-from-tarkov");
+        assert!(click(probe, &mut view, &state, "Новая игра").is_none());
+        assert!(view.page == Page::New && view.category.text.is_empty());
+        view.category.text = "Rust".into();
+        let switched = click(probe, &mut view, &state, "Переключить");
+        assert!(matches!(switched, Some(Command::Start { category, .. }) if category == "Rust"));
+        assert_eq!(view.active.as_deref(), Some("rust"));
+
+        let state = running("rust");
+        assert!(click(probe, &mut view, &state, "Настройки").is_none());
+        assert_eq!(view.page, Page::Settings);
+        assert!(click(probe, &mut view, &state, "Выйти").is_none());
+        assert!(click(probe, &mut view, &state, "Rust").is_none());
+        assert_eq!(view.page, Page::Session);
+        let stopped = click(probe, &mut view, &state, "Остановить");
+        assert!(matches!(stopped, Some(Command::Stop)));
+
+        let state = Snapshot {
+            running: false,
+            ..state
+        };
+        let resumed = click(probe, &mut view, &state, "Продолжить");
+        assert!(matches!(resumed, Some(Command::Start { category, .. }) if category == "Rust"));
+    }
+
+    #[test]
+    fn a_listed_game_starts_with_enter_and_can_be_removed_once_stopped() {
+        let mut probe = Probe::new(780., 600.);
+        let mut view = view(&probe);
+        for (name, slug) in [("Rust", "rust"), ("Overwatch 2", "overwatch-2")] {
+            view.games.add(Game {
+                name: name.into(),
+                slug: slug.into(),
+                cover_url: None,
+            });
+        }
+        assert!(click(&mut probe, &mut view, &signed_in(), "Rust").is_none());
+        assert_eq!(view.page, Page::New);
+        let enter = egui::Event::Key {
+            key: Key::Enter,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut action = None;
+        probe.frame(vec![enter], |ctx| {
+            action = view.show(ctx, &signed_in()).or(action.take());
+        });
+        assert!(matches!(action, Some(Command::Start { category, .. }) if category == "Rust"));
+
+        // The cross lies at the right end of the row and shows up under the pointer.
+        let mut state = running("rust");
+        let output = probe.frame(vec![], |ctx| _ = view.show(ctx, &state));
+        // The name is also in the strip above the page, to the right of the sidebar.
+        let row = labels(&output, "Rust")
+            .into_iter()
+            .find(|label| label.left() < sidebar::WIDTH)
+            .unwrap();
+        let cross = pos2(sidebar::WIDTH - 26., row.center().y);
+        let mut press = |view: &mut View, state: &Snapshot| {
+            for events in [vec![egui::Event::PointerMoved(cross)], probe::click(cross)] {
+                probe.frame(events, |ctx| assert!(view.show(ctx, state).is_none()));
+            }
+        };
+        press(&mut view, &state);
+        assert!(view.games.get("rust").is_some() && view.page == Page::Session);
+        state.running = false;
+        press(&mut view, &state);
+        assert!(view.games.get("rust").is_none() && view.games.get("overwatch-2").is_some());
+        assert!(view.active.is_none() && view.category.text.is_empty());
+    }
+
+    #[test]
+    fn a_wrong_link_is_explained_instead_of_starting() {
+        let mut probe = Probe::new(780., 600.);
+        let mut view = view(&probe);
+        view.category.text = "https://example.org/rust".into();
+        assert!(click(&mut probe, &mut view, &signed_in(), "Начать фарм").is_none());
+        assert!(view.page == Page::New && view.active.is_none() && view.games.list.is_empty());
+        let reason = "Нужна ссылка на категорию Twitch";
+        let output = probe.frame(vec![], |ctx| _ = view.show(ctx, &signed_in()));
+        assert_eq!(labels(&output, reason).len(), 1);
+        view.category.text = "Rust".into();
+        let output = probe.frame(vec![], |ctx| _ = view.show(ctx, &signed_in()));
+        assert!(labels(&output, reason).is_empty());
+    }
+
+    #[test]
+    fn rewards_of_the_previous_game_are_hidden_until_the_engine_switches() {
+        let mut probe = Probe::new(780., 600.);
+        let mut view = view(&probe);
+        view.active = Some("rust".into());
+        view.page = Page::Session;
+        let mut state = Snapshot {
+            rewards: vec![Reward {
+                name: "Аптечка".into(),
+                required: 60,
+                ..Default::default()
+            }],
+            ..running("escape-from-tarkov")
+        };
+        let mut shown = |state: &Snapshot| {
+            let output = probe.frame(vec![], |ctx| assert!(view.show(ctx, state).is_none()));
+            // Once above the progress bar and once on its tile.
+            labels(&output, "Аптечка").len()
+        };
+        assert_eq!(shown(&state), 0);
+        state.slug = "rust".into();
+        assert_eq!(shown(&state), 2);
+        // A dead worker never switches. Its message must stay visible.
+        state.slug.clear();
+        state.running = false;
+        assert_eq!(shown(&state), 0);
+        state.error = Some("Процесс подключения завершился".into());
+        assert_ne!(shown(&state), 0);
+    }
+
+    #[test]
+    fn shortcuts_and_escape_move_between_pages() {
+        let mut probe = Probe::new(780., 600.);
+        let mut view = view(&probe);
+        let state = running("rust");
+        view.active = Some("rust".into());
+        view.page = Page::Session;
+        let mut press = |view: &mut View, key, modifiers| {
+            let event = egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers,
+            };
+            probe.frame(vec![event], |ctx| assert!(view.show(ctx, &state).is_none()));
+            probe.frame(vec![], |ctx| assert!(view.show(ctx, &state).is_none()));
+        };
+        press(&mut view, Key::Comma, Modifiers::COMMAND);
+        assert_eq!(view.page, Page::Settings);
+        press(&mut view, Key::Escape, Modifiers::NONE);
+        assert_eq!(view.page, Page::Session);
+        press(&mut view, Key::B, Modifiers::COMMAND);
+        assert!(!view.sidebar);
+        press(&mut view, Key::K, Modifiers::COMMAND);
+        assert!(view.page == Page::New && view.engaged);
+        // The first Esc only leaves the search field.
+        press(&mut view, Key::Escape, Modifiers::NONE);
+        assert_eq!(view.page, Page::New);
+        press(&mut view, Key::Escape, Modifiers::NONE);
+        assert_eq!(view.page, Page::Session);
+    }
+
+    #[test]
+    fn interface_is_restored_and_the_last_game_of_older_versions_is_listed_once() {
+        let probe = Probe::new(780., 600.);
+        let mut view = view(&probe);
+        view.category.select(Game {
+            name: "Rust".into(),
+            slug: "rust".into(),
+            cover_url: None,
+        });
+        view.restore(None);
+        assert!(view.sidebar && !view.claim);
+        assert_eq!(view.games.list[0].slug, "rust");
+        let saved = serde_json::to_vec(&view.saved()).unwrap();
+        assert_eq!(
+            serde_json::from_slice::<Saved>(&saved).unwrap(),
+            view.saved()
+        );
+
+        // An emptied list stays empty, and fields added later get their defaults.
+        view.restore(serde_json::from_str(r#"{"auto_claim":true,"games":[]}"#).ok());
+        assert!(view.claim && view.sidebar && view.games.list.is_empty());
     }
 
     #[test]
@@ -571,9 +950,6 @@ mod tests {
 
     #[test]
     fn other_days_are_collapsed_even_without_current_rewards() {
-        let ctx = Context::default();
-        configure(&ctx);
-        let mut thumbnails = Thumbnails::default();
         let state = Snapshot {
             other_days: vec![Day {
                 campaign: "Winter Drops day 6".into(),
@@ -591,20 +967,14 @@ mod tests {
             .into(),
             ..Default::default()
         };
-        let output = ctx.run(Default::default(), |ctx| {
+        let output = Probe::new(700., 600.).frame(vec![], |ctx| {
             egui::CentralPanel::default().show(ctx, |ui| {
-                assert!(dashboard(ui, &state, &mut thumbnails).is_none());
+                assert!(rewards::show(ui, &state, &mut Thumbnails::default()).is_none());
             });
         });
-        let visible = |label: &str| {
-            output.shapes.iter().any(|s| {
-                matches!(
-                    &s.shape, egui::Shape::Text(t) if t.galley.text() == label
-                )
-            })
-        };
-        assert!(visible("Другие дни") && visible("Winter Drops day 6"));
-        assert!(!visible("Hidden reward") && !visible("Забрать все"));
+        let visible = |label| !labels(&output, label).is_empty();
+        assert!(visible("Скоро") && visible("Winter Drops day 6") && visible("1 награда"));
+        assert!(!visible("Прошлые дни") && !visible("Hidden reward") && !visible("Забрать всё"));
     }
 
     #[test]
@@ -617,7 +987,7 @@ mod tests {
                 required: 60,
                 ..Default::default()
             };
-            4
+            5
         ];
         for claimed in [false, true] {
             rewards.push(Reward {
@@ -634,74 +1004,51 @@ mod tests {
             rewards,
             ..Default::default()
         };
-        let mut thumbnails = Thumbnails::default();
-        for (width, columns) in [(470., 2), (650., 3)] {
-            let ctx = Context::default();
-            configure(&ctx);
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    vec2(width, 600.),
-                )),
-                ..Default::default()
-            };
-            let output = ctx.run(input, |ctx| {
+        for (width, columns) in [(460., 3), (632., 4)] {
+            let output = Probe::new(width, 900.).frame(vec![], |ctx| {
                 egui::CentralPanel::default()
                     .frame(Frame::NONE)
                     .show(ctx, |ui| {
-                        assert!(rewards::show(ui, &state, &mut thumbnails).is_none());
+                        assert!(rewards::show(ui, &state, &mut Thumbnails::default()).is_none());
                         assert!(ui.min_rect().width() <= width + 1.);
                     });
             });
-            let positions = |label: &str| {
-                output
-                    .shapes
-                    .iter()
-                    .filter_map(|s| match &s.shape {
-                        egui::Shape::Text(t) if t.galley.text() == label => Some(t.pos),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-            };
             for label in [
                 "Winter Drops",
                 "Bonus",
                 "Забрать",
                 "Получено",
-                "Забрать все",
+                "Забрать всё",
             ] {
-                assert_eq!(positions(label).len(), 1, "{label}");
+                assert_eq!(labels(&output, label).len(), 1, "{label}");
             }
-            let rings = positions("91%");
-            assert_eq!(rings.len(), 4);
+            let tiles = labels(&output, "55 из 60 мин");
+            assert_eq!(tiles.len(), 5);
+            assert_eq!(labels(&output, "91%").len(), 5);
             assert!(
-                rings[..columns]
+                tiles[..columns]
                     .windows(2)
-                    .all(|w| w[0].x < w[1].x && w[0].y == w[1].y)
+                    .all(|w| w[0].right() < w[1].left() && w[0].top() == w[1].top())
             );
-            assert_eq!(rings[columns].x, rings[0].x);
-            assert!(rings[columns].y > rings[0].y);
+            assert_eq!(tiles[columns].left(), tiles[0].left());
+            assert!(tiles[columns].top() > tiles[0].bottom());
         }
     }
 
     #[test]
-    fn login_and_progress_render_without_side_effects() {
-        let ctx = Context::default();
-        configure(&ctx);
-        let icon = eframe::icon_data::from_png_bytes(ICON_PNG).unwrap();
-        assert_eq!((icon.width, icon.height), (512, 512));
-        assert_eq!(icon.rgba[3], 0);
-        let mut view = View::new(&ctx, &icon);
-        let login = Snapshot {
+    fn sign_in_and_progress_render_without_side_effects() {
+        let code = Snapshot {
             busy: true,
             device_code: Some("TESTCODE".into()),
             ..Default::default()
         };
+        let offline = Snapshot {
+            can_restore: true,
+            error: Some("Нет ответа от Twitch".into()),
+            ..Default::default()
+        };
         let active = Snapshot {
-            account: Some("viewer".into()),
-            running: true,
             channel: Some("example_channel".into()),
-            category: "Rust".into(),
             rewards: vec![Reward {
                 name: "Награда".into(),
                 campaign: "Кампания".into(),
@@ -709,31 +1056,49 @@ mod tests {
                 required: 60,
                 ..Default::default()
             }],
-            ..Default::default()
+            ..running("rust")
         };
-        for (snapshot, labels) in [
-            (login, ["TESTCODE", "Открыть Twitch"]),
-            (active, ["example_channel", "25%"]),
+        for (state, expected) in [
+            (code, &["S", "Скопировать и открыть Twitch", "Отмена"][..]),
+            (
+                offline,
+                &[
+                    "Нет ответа от Twitch",
+                    "Повторить подключение",
+                    "Войти заново",
+                ],
+            ),
+            (Snapshot::default(), &["Получить код входа"]),
+            (
+                active,
+                &["example_channel", "Идёт фарм", "ещё 45 мин", "25%"],
+            ),
         ] {
-            let input = egui::RawInput {
-                screen_rect: Some(egui::Rect::from_min_size(
-                    egui::Pos2::ZERO,
-                    vec2(780., 600.),
-                )),
-                ..Default::default()
-            };
-            let output = ctx.run(input, |ctx| {
-                assert!(view.show(ctx, &snapshot).is_none());
+            let mut probe = Probe::new(780., 600.);
+            let mut view = view(&probe);
+            view.active = Some("rust".into());
+            view.page = Page::Session;
+            let output = probe.frame(vec![], |ctx| {
+                assert!(view.show(ctx, &state).is_none());
             });
             assert!(output.platform_output.commands.is_empty());
-            for expected in labels {
-                assert!(
-                    output.shapes.iter().any(|s| matches!(
-                        &s.shape, egui::Shape::Text(t) if t.galley.text() == expected
-                    )),
-                    "missing label {expected}"
-                );
+            for label in expected {
+                assert_eq!(labels(&output, label).len(), 1, "{label}");
             }
         }
+    }
+
+    #[test]
+    fn a_failed_sign_in_can_be_retried_without_a_new_code() {
+        let mut probe = Probe::new(780., 600.);
+        let mut view = view(&probe);
+        let state = Snapshot {
+            can_restore: true,
+            ..Default::default()
+        };
+        let retry = click(&mut probe, &mut view, &state, "Повторить подключение");
+        assert!(matches!(retry, Some(Command::Restore)));
+        let again = click(&mut probe, &mut view, &state, "Войти заново");
+        assert!(matches!(again, Some(Command::Login)));
     }
 }

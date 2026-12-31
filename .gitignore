@@ -4,4 +4,5 @@
 /session.lock
 /keep-awake.json
 /last-category.json
+/interface.json
 /.env

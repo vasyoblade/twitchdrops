@@ -51,7 +51,7 @@ pub fn category(input: &str) -> Result<String> {
         "Проверьте название игры"
     );
     if name.contains("://") {
-        let url = url::Url::parse(name)?;
+        let url = url::Url::parse(name).context("Проверьте ссылку на категорию Twitch")?;
         ensure!(
             url.scheme() == "https"
                 && matches!(url.host_str(), Some("www.twitch.tv" | "twitch.tv")),

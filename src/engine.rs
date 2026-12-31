@@ -35,11 +35,15 @@ impl Reward {
 #[derive(Clone, Default, Debug)]
 pub struct Snapshot {
     pub account: Option<String>,
+    // A saved sign-in that Twitch hasn't confirmed, for example while offline.
+    pub can_restore: bool,
     pub device_code: Option<String>,
     pub busy: bool,
     pub running: bool,
     #[cfg(target_os = "macos")]
     pub sleep: crate::power::Status,
+    // Identifies the game of these rewards even before Twitch returns its name.
+    pub slug: String,
     pub category: String,
     pub channel: Option<String>,
     pub viewers: u64,
@@ -91,7 +95,7 @@ impl Snapshot {
                 .any(|day| day.period.needs_preview(&day.rewards))
     }
 
-    fn ready_ids(&self) -> impl Iterator<Item = &str> {
+    pub fn ready_ids(&self) -> impl Iterator<Item = &str> {
         self.rewards
             .iter()
             .chain(self.past_days().flat_map(|day| &day.rewards))
@@ -225,7 +229,10 @@ impl Snapshot {
 pub enum Command {
     Login,
     Logout,
+    Restore,
     Start { category: String, claim: bool },
+    AutoClaim(bool),
+    Refresh,
     Preview(String),
     Claim(Vec<String>),
     ClaimAllDays,
@@ -235,6 +242,11 @@ pub enum Command {
 impl Command {
     fn is_claim(&self) -> bool {
         matches!(self, Self::Claim(_) | Self::ClaimAllDays)
+    }
+
+    // These leave the current session and channel in place.
+    fn keeps_session(&self) -> bool {
+        self.is_claim() || matches!(self, Self::AutoClaim(_) | Self::Refresh | Self::Preview(_))
     }
 }
 
@@ -280,7 +292,7 @@ impl Engine {
         let state = Arc::new(Mutex::new(Session {
             snapshot: Snapshot {
                 busy: true,
-                status: "Проверяю сессию Twitch…".into(),
+                status: CHECKING.into(),
                 ..Default::default()
             },
             ..Default::default()
@@ -381,8 +393,20 @@ impl Mode {
     }
 }
 
+fn restore(state: &mut Snapshot, api: &mut Api) {
+    state.error = api.restore().err().map(|e| format!("{e:#}"));
+    state.busy = false;
+    state.status = if api.account.is_some() {
+        "Выберите игру и начните фарм."
+    } else {
+        "Войдите в Twitch."
+    }
+    .into();
+}
+
 fn publish(state: &mut Snapshot, shared: &Shared, api: &Api) {
     state.account = api.account.clone();
+    state.can_restore = api.account.is_none() && api.has_token();
     state.bytes = api.bytes;
     let mut session = shared.lock().unwrap();
     #[cfg(target_os = "macos")]
@@ -404,13 +428,7 @@ fn worker(
     let mut state = Snapshot::default();
     let mut mode = Mode::Idle;
     let mut wait = Duration::ZERO;
-    state.error = api.restore().err().map(|e| format!("{e:#}"));
-    state.status = if api.account.is_some() {
-        "Выберите категорию и начните фарм."
-    } else {
-        "Войдите в Twitch."
-    }
-    .into();
+    restore(&mut state, &mut api);
     publish(&mut state, &shared, &api);
     loop {
         let waiting_since = Instant::now();
@@ -426,8 +444,7 @@ fn worker(
             },
         };
         if let Some(cmd) = command {
-            // Inventory actions leave the current session and channel in place.
-            if !cmd.is_claim() && !matches!(cmd, Command::Preview(_)) {
+            if !cmd.keeps_session() {
                 cancel.store(false, Ordering::Release);
                 mode = Mode::Idle;
                 state.busy = false;
@@ -439,6 +456,22 @@ fn worker(
                 state.viewers = 0;
             }
             match cmd {
+                Command::AutoClaim(claim) => {
+                    wait = wait.saturating_sub(waiting_since.elapsed());
+                    if let Mode::Watch(job) = &mut mode {
+                        job.claim = claim;
+                        // Don't leave ready rewards until the next scheduled check.
+                        if claim && state.rewards.iter().any(Reward::ready) {
+                            wait = job.check_now(&mut state);
+                        }
+                    }
+                }
+                Command::Refresh => {
+                    wait = wait.saturating_sub(waiting_since.elapsed());
+                    if let Mode::Watch(job) = &mut mode {
+                        wait = job.check_now(&mut state);
+                    }
+                }
                 Command::Preview(id) => {
                     wait = wait.saturating_sub(waiting_since.elapsed());
                     if api.account.is_none()
@@ -477,16 +510,16 @@ fn worker(
                                 ..Default::default()
                             };
                         } else if let Mode::Watch(job) = &mut mode {
-                            job.next_discovery = SystemTime::now();
-                            state.next_check = Some(job.next_discovery);
-                            wait = Duration::ZERO;
+                            wait = job.check_now(&mut state);
                         }
                     }
                     publish(&mut state, &shared, &api);
                     claiming.store(false, Ordering::Release);
                     continue;
                 }
-                Command::Stop => state.status = "Остановлено".into(),
+                Command::Stop => {
+                    state.status = "Twitch хранит набранные минуты до конца кампании.".into();
+                }
                 Command::Logout => {
                     state = Snapshot::default();
                     state.error = api
@@ -494,6 +527,15 @@ fn worker(
                         .err()
                         .map(|e| format!("Ошибка выхода из профиля. {e}"));
                     state.status = "Выполнен выход".into();
+                }
+                Command::Restore => {
+                    state = Snapshot {
+                        busy: true,
+                        status: CHECKING.into(),
+                        ..Default::default()
+                    };
+                    publish(&mut state, &shared, &api);
+                    restore(&mut state, &mut api);
                 }
                 Command::Login => {
                     state = Snapshot {
@@ -526,6 +568,7 @@ fn worker(
                             Ok(slug) => {
                                 api.bytes = 0;
                                 state = Snapshot {
+                                    slug: slug.clone(),
                                     category,
                                     running: true,
                                     next_check: Some(SystemTime::now()),
@@ -554,7 +597,7 @@ fn worker(
                             state.device_code = None;
                             state.error = result.err().map(|e| format!("{e:#}"));
                             state.status = if state.error.is_none() {
-                                "Вход выполнен. Выберите категорию."
+                                "Вход выполнен. Выберите игру."
                             } else {
                                 "Не удалось войти"
                             }
@@ -604,6 +647,7 @@ fn worker(
     }
 }
 
+const CHECKING: &str = "Проверяю вход в Twitch…";
 const POLL: Duration = Duration::from_secs(20);
 const SYNC: Duration = Duration::from_secs(85);
 const DISCOVERY: Duration = Duration::from_secs(5 * 60);
@@ -698,6 +742,13 @@ impl Job {
             last_change: Instant::now(),
             allowed_offset: 0,
         }
+    }
+
+    // Both queries are due at once. Returns how long the worker should wait.
+    fn check_now(&mut self, state: &mut Snapshot) -> Duration {
+        self.next_discovery = SystemTime::now();
+        state.next_check = Some(self.next_discovery);
+        Duration::ZERO
     }
 
     fn disconnect(&mut self, state: &mut Snapshot) {
@@ -1015,6 +1066,54 @@ mod tests {
         assert_eq!(state.rewards[0].drop_id, "d2");
         assert_eq!(state.other_days[0].period, Period::Past);
         assert_eq!(state.next_check, Some(start + SYNC));
+    }
+
+    #[test]
+    fn a_requested_check_repeats_both_queries_at_once() {
+        let mut job = Job::new("rust".into(), false);
+        job.next_discovery = SystemTime::now() + DISCOVERY;
+        let mut state = Snapshot {
+            running: true,
+            next_check: Some(SystemTime::now() + SYNC),
+            ..Default::default()
+        };
+        assert!(job.check_now(&mut state).is_zero());
+        assert!(state.until_check().is_zero());
+        assert!(job.next_discovery <= SystemTime::now());
+    }
+
+    #[test]
+    fn worker_restores_and_ignores_session_commands_without_a_session() -> Result<()> {
+        // No saved sign-in, so nothing here reaches the network.
+        let dir = std::env::temp_dir().join(format!(
+            "drops-worker-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        let lock = crate::api::lock(&dir)?;
+        let engine = Engine::new(Api::new(&dir, "test".into())?, lock)?;
+        for command in [Command::Refresh, Command::AutoClaim(true), Command::Restore] {
+            assert!(command.keeps_session() != matches!(command, Command::Restore));
+            engine.send(command);
+        }
+        engine.send(Command::Start {
+            category: "Rust".into(),
+            claim: false,
+        });
+        let start = Instant::now();
+        let state = loop {
+            let state = engine.snapshot();
+            if state.error.is_some() || start.elapsed() > Duration::from_secs(10) {
+                break state;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(state.error.as_deref(), Some("Сначала войдите в Twitch"));
+        assert!(!state.busy && !state.running && !state.can_restore);
+        drop(engine);
+        // The worker may hold its lock file a moment longer, so this is best effort.
+        let _ = std::fs::remove_dir_all(dir);
+        Ok(())
     }
 
     #[test]

@@ -47,6 +47,16 @@ impl Thumbnails {
         None
     }
 
+    /// Box art of a game. The search returns a tiny copy, and the size is part of the address.
+    pub(super) fn cover(&mut self, url: Option<&str>, large: bool) -> Option<TextureHandle> {
+        let url = url?;
+        if large {
+            let full = url.replace("-54x72.", "-188x250.");
+            return self.get(&full).or_else(|| self.get(url));
+        }
+        self.get(url)
+    }
+
     pub(super) fn poll(&mut self, ctx: &Context, http: &Client) {
         self.loading.retain(|url, rx| {
             let (size, image) = match rx.try_recv() {

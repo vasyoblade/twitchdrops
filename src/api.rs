@@ -189,6 +189,10 @@ impl Api {
         Ok(true)
     }
 
+    pub fn has_token(&self) -> bool {
+        self.token.is_some()
+    }
+
     pub fn restore(&mut self) -> Result<()> {
         let data = match fs::read(&self.path) {
             Ok(data) => data,

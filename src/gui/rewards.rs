@@ -1,12 +1,10 @@
-use std::{
-    f32::consts::{FRAC_PI_2, TAU},
-    time::Duration,
-};
+//! Reward tiles of the current campaigns, then the days to come and the past ones.
+use std::time::Duration;
 
-use chrono::Local;
+use chrono::{DateTime, Datelike, Local, Utc};
 use eframe::egui::{
-    Align, Align2, Button, CollapsingHeader, CursorIcon, FontId, Frame, Image, Label, Layout,
-    Margin, Rect, Sense, Stroke, TextureHandle, Ui, Vec2, WidgetInfo, WidgetType,
+    Align, Align2, Color32, CursorIcon, FontId, Image, Rect, Response, Sense, Spinner, Stroke,
+    StrokeKind, TextureHandle, Ui, Vec2, WidgetInfo, WidgetType,
     collapsing_header::CollapsingState,
     pos2,
     text::{LayoutJob, TextWrapping},
@@ -14,96 +12,127 @@ use eframe::egui::{
 };
 
 use super::{
-    BG, BORDER, CORAL, GREEN, LILAC, MUTED, PANEL, RAISED, Thumbnails, VIOLET, WHITE, heading_font,
-    icon::Icon, text, title,
+    BG, BORDER, CORAL, FAINT, GREEN, LILAC, LINE, MUTED, PANEL, RAISED, Thumbnails, VIOLET, WHITE,
+    heading_font,
+    icon::{Icon, chevron},
+    text, title,
+    widgets::{self, Tone, line},
 };
-use crate::campaign::{Period, Window};
+use crate::campaign::{Day, Period, Window};
 use crate::engine::{Command, Reward, Snapshot};
 
-const MIN_WIDTH: f32 = 192.;
-const DIAMETER: f32 = 62.;
-const RING_WIDTH: f32 = 2.5;
+// The narrowest tile. Wider windows stretch it before adding another column.
+const TILE: Vec2 = vec2(144., 180.);
+const GAP: f32 = 10.;
+const ART: f32 = 74.;
+const CAMPAIGNS: &str = "https://www.twitch.tv/drops/campaigns";
 
-fn empty_rewards(ui: &mut Ui, checked: bool) {
-    Frame::new()
-        .fill(PANEL)
-        .corner_radius(14)
-        .inner_margin(16)
-        .show(ui, |ui| {
-            ui.take_available_width();
-            ui.vertical_centered(|ui| {
-                let (rect, _) = ui.allocate_exact_size(Vec2::splat(46.), Sense::hover());
-                let painter = ui.painter();
-                painter.circle_filled(rect.center(), 23., PANEL.lerp_to_gamma(VIOLET, 0.18));
-                Icon::Gift.paint(painter, rect.center(), 26., LILAC);
-                let message = if checked {
-                    "Для этой игры пока нет данных о наградах."
-                } else {
-                    "Выберите игру и начните фарм, чтобы увидеть награды."
-                };
-                ui.label(text(message, 14., MUTED));
-            });
+pub(super) fn show(ui: &mut Ui, state: &Snapshot, thumbnails: &mut Thumbnails) -> Option<Command> {
+    let mut action = heading(ui, state);
+    if state.rewards.is_empty() && state.other_days.is_empty() {
+        if state.running && state.updated.is_none() {
+            placeholders(ui);
+        } else {
+            empty(ui, state);
+        }
+        return action;
+    }
+    for group in state
+        .rewards
+        .chunk_by(|a, b| a.campaign == b.campaign && a.window == b.window)
+    {
+        let first = &group[0];
+        campaign(ui, &first.campaign, &until(&first.window));
+        action = grid(ui, group, Period::Current, state, thumbnails).or(action);
+        ui.add_space(6.);
+    }
+    let mut days = |ui: &mut Ui, upcoming: bool| {
+        let mut action = None;
+        for other in state.other_days.iter() {
+            if upcoming == (other.period == Period::Upcoming) {
+                action = day(ui, other, state, thumbnails).or(action);
+            }
+        }
+        action
+    };
+    if (state.other_days.iter()).any(|day| day.period == Period::Upcoming) {
+        section(ui, "Скоро", |_| ());
+        action = days(ui, true).or(action);
+    }
+    if (state.other_days.iter()).any(|day| day.period != Period::Upcoming) {
+        // Twitch lists some past days without details. They may still hold
+        // rewards, which "Забрать всё" can't promise beforehand.
+        let unknown = state.ready_ids().next().is_none() && state.can_claim_all_days();
+        section(ui, "Прошлые дни", |ui| {
+            let enabled = !state.claiming && !state.busy;
+            if unknown
+                && ui
+                    .add_enabled_ui(enabled, |ui| {
+                        let label = "Проверить и забрать";
+                        widgets::button(ui, Tone::Quiet, None, label, vec2(0., 30.))
+                            .on_hover_text("Узнать у Twitch, не осталось ли там наград")
+                            .clicked()
+                    })
+                    .inner
+            {
+                action = Some(Command::ClaimAllDays);
+            }
         });
-}
-
-fn claim_button(label: &str, width: f32, enabled: bool) -> Button<'static> {
-    Button::new(title(label, 14., WHITE))
-        .min_size(vec2(width, 34.))
-        .corner_radius(18)
-        .fill(if enabled { VIOLET } else { BORDER })
+        action = days(ui, false).or(action);
+    }
+    if state.limited_catalogue && state.other_days.is_empty() {
+        ui.label(text(
+            "Общий каталог Twitch недоступен, поэтому других дней не видно.",
+            13.,
+            FAINT,
+        ));
+        ui.hyperlink_to(text("Кампании Twitch", 13., LILAC), CAMPAIGNS);
+    }
+    action
 }
 
 fn heading(ui: &mut Ui, state: &Snapshot) -> Option<Command> {
     let mut action = None;
-    let has_past = state.past_days().next().is_some();
-    ui.horizontal(|ui| {
-        if has_past {
-            ui.set_height(34.);
-        }
-        ui.label(title("Награды", 21., WHITE));
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            if has_past {
-                let enabled = !state.claiming && !state.busy && state.can_claim_all_days();
-                let button = Button::new(title("Забрать за все дни", 14., LILAC))
-                    .min_size(vec2(166., 34.))
-                    .corner_radius(18)
-                    .fill(PANEL.lerp_to_gamma(VIOLET, 0.18));
-                if ui
-                    .add_enabled(enabled, button)
-                    .on_hover_text("Забрать награды этой игры за сегодня и все прошлые дни, включая свёрнутые.")
-                    .on_disabled_hover_text("Нет доступных наград или сбор уже идёт.")
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::hover());
+    let name = ui
+        .painter()
+        .layout_no_wrap("Награды".into(), heading_font(18.), WHITE);
+    let count = pos2(row.left() + name.size().x + 10., row.center().y + 1.);
+    ui.painter().galley(
+        row.left_center() - vec2(0., name.size().y / 2.),
+        name,
+        WHITE,
+    );
+    if !state.rewards.is_empty() {
+        let claimed = state.rewards.iter().filter(|r| r.claimed).count();
+        ui.painter().text(
+            count,
+            Align2::LEFT_CENTER,
+            format!("{claimed} из {}", state.rewards.len()),
+            FontId::proportional(13.),
+            FAINT,
+        );
+    }
+    widgets::inside(ui, row, widgets::from_right(), |ui| {
+        if state.claiming {
+            ui.label(text("Забираю награды…", 13., MUTED));
+            ui.add(Spinner::new().size(17.).color(LILAC));
+        } else if state.ready_ids().next().is_some() {
+            ui.add_enabled_ui(!state.busy, |ui| {
+                if widgets::button(ui, Tone::Good, None, "Забрать всё", vec2(0., 30.))
+                    .on_hover_text("Все готовые награды этой игры, включая прошлые дни")
                     .clicked()
                 {
                     action = Some(Command::ClaimAllDays);
                 }
-            }
-            // A single campaign already has its own count directly below the heading.
-            if state.rewards.windows(2).any(|pair| {
-                pair[0].campaign != pair[1].campaign || pair[0].window != pair[1].window
-            }) {
-                let claimed = state.rewards.iter().filter(|r| r.claimed).count();
-                let label = if has_past { "Сегодня" } else { "Получено" };
-                ui.label(text(
-                    format!("{label} {claimed} из {}", state.rewards.len()),
-                    13.,
-                    MUTED,
-                ));
-            }
-        });
+            });
+        }
     });
-    if state.rewards.is_empty() && state.other_days.is_empty() {
-        empty_rewards(ui, state.running || state.updated.is_some());
-    }
-    if state.claiming {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(text("Получаем награды…", 13., LILAC));
-        });
-    } else {
+    if !state.claiming {
         if let Some((at, notice)) = &state.claim_notice
             && at.elapsed() < Duration::from_secs(8)
         {
-            ui.label(text(notice, 13., LILAC));
+            ui.label(text(notice, 13., GREEN));
         }
         if let Some(error) = &state.claim_error {
             ui.label(text(error, 13., CORAL));
@@ -112,310 +141,394 @@ fn heading(ui: &mut Ui, state: &Snapshot) -> Option<Command> {
     action
 }
 
-pub(super) fn show(ui: &mut Ui, state: &Snapshot, thumbnails: &mut Thumbnails) -> Option<Command> {
-    let mut action = heading(ui, state);
-    for group in state
-        .rewards
-        .chunk_by(|a, b| a.campaign == b.campaign && a.window == b.window)
-    {
-        if let Some(cmd) = day(
-            ui,
-            &group[0].campaign,
-            &group[0].window,
-            Period::Current,
-            group,
-            thumbnails,
-            state,
-        ) {
-            action = Some(cmd);
+/// Shapes of the tiles to come, while Twitch is being asked for the first time.
+fn placeholders(ui: &mut Ui) {
+    let (columns, width) = columns(ui.available_width());
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), TILE.y), Sense::hover());
+    for i in 0..columns {
+        let fade = 1. - 0.7 * i as f32 / columns as f32;
+        let left = rect.left() + i as f32 * (width + GAP);
+        let cell = Rect::from_min_size(pos2(left, rect.top()), vec2(width, TILE.y));
+        let p = ui.painter();
+        p.rect_filled(cell, 14, PANEL.gamma_multiply(fade));
+        let art = Rect::from_center_size(cell.center() - vec2(0., 32.), Vec2::splat(ART));
+        p.rect_filled(art, 12, RAISED.gamma_multiply(fade));
+        for (y, width) in [(28., 0.62), (66., 0.8)] {
+            let bar = vec2(cell.width() * width, 8.);
+            let bar = Rect::from_center_size(cell.center() + vec2(0., y), bar);
+            p.rect_filled(bar, 4, RAISED.gamma_multiply(fade));
         }
     }
-    if !state.rewards.is_empty() {
-        action = claim_all(ui, &state.rewards, state).or(action);
-    }
-
-    let has_days = !state.other_days.is_empty();
-    if has_days || state.updated.is_some() {
-        ui.add_space(6.);
-        CollapsingHeader::new(title("Другие дни", 16., WHITE))
-            .id_salt(("other-days", &state.category, has_days))
-            .default_open(has_days)
-            .show_unindented(ui, |ui| {
-                if !has_days {
-                    ui.label(text(
-                        if state.limited_catalogue {
-                            "Общий каталог недоступен. В инвентаре нет других дней для этой игры."
-                        } else {
-                            "Twitch пока не передал другие дни для этой игры."
-                        },
-                        14.,
-                        MUTED,
-                    ));
-                    ui.hyperlink_to("Кампании Twitch", "https://www.twitch.tv/drops/campaigns");
-                }
-                for other in state.other_days.iter() {
-                    if let Some(cmd) = day(
-                        ui,
-                        &other.campaign,
-                        &other.window,
-                        other.period,
-                        &other.rewards,
-                        thumbnails,
-                        state,
-                    ) {
-                        action = Some(cmd);
-                    }
-                }
-            });
-    }
-    action
 }
 
-fn date_range(window: &Window) -> String {
-    let start = window.start.map(|date| date.with_timezone(&Local));
-    let end = window.end.map(|date| date.with_timezone(&Local));
-    match (start, end) {
+fn empty(ui: &mut Ui, state: &Snapshot) {
+    widgets::card(24).show(ui, |ui| {
+        ui.take_available_width();
+        ui.vertical_centered(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.), Sense::hover());
+            let p = ui.painter();
+            p.rect_filled(rect, 13, PANEL.lerp_to_gamma(VIOLET, 0.2));
+            Icon::Gift.paint(p, rect.center(), 24., LILAC);
+            ui.add_space(4.);
+            ui.label(text(
+                if state.updated.is_none() {
+                    "Награды появятся после первой проверки."
+                } else if state.limited_catalogue {
+                    "Общий каталог Twitch недоступен, а в инвентаре наград этой игры нет."
+                } else {
+                    "Сейчас у этой игры нет наград за просмотр."
+                },
+                14.,
+                MUTED,
+            ));
+            ui.hyperlink_to(text("Кампании Twitch", 13.5, LILAC), CAMPAIGNS);
+        });
+    });
+}
+
+fn section(ui: &mut Ui, name: &str, right: impl FnOnce(&mut Ui)) {
+    ui.add_space(14.);
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
+    ui.painter().text(
+        row.left_center(),
+        Align2::LEFT_CENTER,
+        name,
+        heading_font(15.),
+        WHITE,
+    );
+    widgets::inside(ui, row, widgets::from_right(), right);
+}
+
+/// The name of a campaign on the left and its deadline on the right.
+fn campaign(ui: &mut Ui, name: &str, dates: &str) {
+    let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::hover());
+    let dates = line(ui, dates, FontId::proportional(12.5), FAINT, f32::INFINITY);
+    let room = row.width() - dates.size().x - 14.;
+    let label = line(ui, name, FontId::proportional(13.5), MUTED, room);
+    let y = row.center().y;
+    if label.elided {
+        response.on_hover_text(name);
+    }
+    let right = pos2(row.right() - dates.size().x, y - dates.size().y / 2.);
+    let left = pos2(row.left(), y - label.size().y / 2.);
+    ui.painter().galley(right, dates, FAINT);
+    ui.painter().galley(left, label, MUTED);
+}
+
+fn moment(at: DateTime<Local>, now: DateTime<Local>) -> String {
+    const MONTHS: [&str; 12] = [
+        "янв", "фев", "мар", "апр", "мая", "июн", "июл", "авг", "сен", "окт", "ноя", "дек",
+    ];
+    let (day, month) = (at.day(), MONTHS[at.month0() as usize]);
+    // Campaigns last for weeks, so a year only helps with distant dates.
+    if (now - at).num_days().abs() > 180 {
+        format!("{day} {month} {}, {}", at.year(), at.format("%H:%M"))
+    } else {
+        format!("{day} {month}, {}", at.format("%H:%M"))
+    }
+}
+
+fn until(window: &Window) -> String {
+    window.end.map_or_else(String::new, |end| {
+        format!("до {}", moment(end.with_timezone(&Local), Local::now()))
+    })
+}
+
+fn dates(window: &Window) -> String {
+    let now = Local::now();
+    let local = |at: Option<DateTime<Utc>>| at.map(|at| at.with_timezone(&Local));
+    match (local(window.start), local(window.end)) {
         (Some(a), Some(b)) if a.date_naive() == b.date_naive() => {
-            format!("{} – {}", a.format("%d.%m.%Y   %H:%M"), b.format("%H:%M"))
+            format!("{} – {}", moment(a, now), b.format("%H:%M"))
         }
-        (Some(a), Some(b)) => format!(
-            "{} — {}",
-            a.format("%d.%m.%Y %H:%M"),
-            b.format("%d.%m.%Y %H:%M")
-        ),
-        (Some(a), None) => format!("С {}", a.format("%d.%m.%Y %H:%M")),
-        (None, Some(b)) => format!("До {}", b.format("%d.%m.%Y %H:%M")),
+        (Some(a), Some(b)) => format!("{} – {}", moment(a, now), moment(b, now)),
+        (Some(a), None) => format!("с {}", moment(a, now)),
+        (None, Some(b)) => format!("до {}", moment(b, now)),
         _ => String::new(),
     }
 }
 
-fn day_badge(ui: &Ui, rect: Rect, period: Period, rewards: &[Reward], past_ready: usize) -> Rect {
-    let (status, color) = match period {
-        Period::Current => ("Сейчас", GREEN),
-        Period::Upcoming => ("Скоро", LILAC),
-        Period::Past if past_ready > 0 => ("Завершено", GREEN),
-        Period::Past => ("Завершено", MUTED),
-        Period::Received => ("Получено", GREEN),
+/// "1 награда", "2 награды", "5 наград".
+fn counted(count: usize) -> String {
+    let word = match (count % 10, count % 100) {
+        (1, n) if n != 11 => "награда",
+        (2..=4, n) if !(12..=14).contains(&n) => "награды",
+        _ => "наград",
     };
-    let count = if past_ready > 0 {
-        format!("{status}  ·  доступно {past_ready}")
-    } else if rewards.is_empty() {
-        status.to_owned()
-    } else if matches!(period, Period::Upcoming | Period::Received) {
-        format!("{status}  ·  {}", rewards.len())
-    } else {
-        let claimed = rewards.iter().filter(|r| r.claimed).count();
-        format!("{status}  ·  {claimed}/{}", rewards.len())
-    };
-    let painter = ui.painter();
-    let label = painter.layout_no_wrap(count, FontId::proportional(12.), color);
-    let padding = vec2(10., 4.);
-    let badge = Align2::RIGHT_CENTER.anchor_size(
-        rect.right_center() - vec2(12., 0.),
-        label.size() + 2. * padding,
-    );
-    painter.rect_filled(badge, 12, color.gamma_multiply(0.10));
-    painter.galley(badge.min + padding, label, color);
-    badge
+    format!("{count} {word}")
 }
 
-fn day(
-    ui: &mut Ui,
-    campaign: &str,
-    window: &Window,
-    period: Period,
-    rewards: &[Reward],
-    thumbnails: &mut Thumbnails,
-    state: &Snapshot,
-) -> Option<Command> {
+/// A collapsed day of the same game. Its rewards may be loaded when it opens.
+fn day(ui: &mut Ui, day: &Day, state: &Snapshot, thumbnails: &mut Thumbnails) -> Option<Command> {
+    let Day {
+        campaign,
+        window,
+        period,
+        rewards,
+    } = day;
     let id = ui.make_persistent_id(("drops-day", window, campaign, period));
-    let current = period == Period::Current;
-    let enabled = !state.claiming && !state.busy;
-    let past_ready = if period == Period::Past {
-        rewards.iter().filter(|r| r.ready()).count()
-    } else {
-        0
-    };
-    let mut section = CollapsingState::load_with_default_open(ui.ctx(), id, current);
-    let dates = date_range(window);
-    let height = if dates.is_empty() { 40. } else { 56. };
-    let (_, rect) = ui.allocate_space(vec2(ui.available_width(), height));
-    let response = ui
-        .interact(rect, id, Sense::click())
-        .on_hover_cursor(CursorIcon::PointingHand);
-    response.widget_info(|| WidgetInfo::labeled(WidgetType::CollapsingHeader, true, campaign));
+    let mut open = CollapsingState::load_with_default_open(ui.ctx(), id, false);
+    let loading = state.loading_day.as_deref() == Some(window.campaign_id.as_str());
     let mut action = None;
-    if response.clicked() {
-        section.toggle(ui);
-        if section.is_open()
-            && period.needs_preview(rewards)
-            && state.loading_day.as_deref() != Some(window.campaign_id.as_str())
-        {
-            action = Some(Command::Preview(window.campaign_id.clone()));
+    widgets::card(0).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 0.;
+        let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 54.));
+        let response = ui
+            .interact(rect, id, Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        response.widget_info(|| WidgetInfo::labeled(WidgetType::CollapsingHeader, true, campaign));
+        if response.clicked() {
+            open.toggle(ui);
+            if open.is_open() && period.needs_preview(rewards) && !loading {
+                action = Some(Command::Preview(window.campaign_id.clone()));
+            }
         }
-    }
-    let painter = ui.painter();
-    let hover = response.hovered() || response.has_focus();
-    painter.rect_filled(rect, 15, if hover { BORDER } else { RAISED });
-    let arrow = rect.left_center() + vec2(18., 0.);
-    let direction = Vec2::angled(FRAC_PI_2 * section.openness(ui.ctx()));
-    let normal = vec2(-direction.y, direction.x);
-    painter.line(
-        vec![
-            arrow - direction * 2.5 - normal * 4.5,
-            arrow + direction * 2.5,
-            arrow - direction * 2.5 + normal * 4.5,
-        ],
-        Stroke::new(
-            1.8_f32,
-            if hover || section.is_open() {
-                LILAC
+        let hover = response.hovered() || response.has_focus();
+        let (label, color) = summary(*period, rewards);
+        let p = ui.painter();
+        let turn = 0.25 * open.openness(ui.ctx());
+        let arrow = if hover { WHITE } else { FAINT };
+        chevron(p, rect.left_center() + vec2(20., 0.), turn, arrow);
+        let label = p.layout_no_wrap(label, FontId::proportional(12.5), color);
+        let end = rect.right() - 16. - label.size().x;
+        p.galley(
+            pos2(end, rect.center().y - label.size().y / 2.),
+            label,
+            color,
+        );
+
+        let left = rect.left() + 36.;
+        let dates = dates(window);
+        let room = end - left - 12.;
+        let name = line(ui, campaign, heading_font(13.5), WHITE, room);
+        let dates = line(ui, &dates, FontId::proportional(12.), FAINT, room);
+        let full = name.elided || dates.elided;
+        let height = name.size().y
+            + if dates.is_empty() {
+                0.
             } else {
-                MUTED
-            },
-        ),
-    );
-    let badge = day_badge(ui, rect, period, rewards, past_ready);
-    let x = rect.left() + 34.;
-    let line = |value: &str, font, color, y| {
-        let mut job = LayoutJob::simple_singleline(value.to_owned(), font, color);
-        job.wrap = TextWrapping::truncate_at_width((badge.left() - x - 10.).max(1.));
-        let label = painter.layout_job(job);
-        let elided = label.elided;
-        painter.galley(pos2(x, y - label.size().y / 2.), label, color);
-        elided
-    };
-    let y = rect.center().y - if dates.is_empty() { 0. } else { 9. };
-    let name_elided = line(campaign, heading_font(15.), WHITE, y);
-    if !dates.is_empty() && line(&dates, FontId::proportional(12.), MUTED, y + 19.) {
-        response.on_hover_text(format!("{campaign}\n{dates}"));
-    } else if name_elided {
-        response.on_hover_text(campaign);
-    }
-    let _ = section.show_body_unindented(ui, |ui| {
-        if state.loading_day.as_deref() == Some(window.campaign_id.as_str())
-            || matches!(action, Some(Command::Preview(_)))
-        {
-            ui.horizontal(|ui| {
-                ui.spinner();
-                ui.label(text(
-                    if rewards.is_empty() {
-                        "Загружаю награды…"
-                    } else {
-                        "Проверяю доступность наград…"
-                    },
-                    13.,
-                    MUTED,
-                ));
-            });
-        } else if rewards.is_empty() {
-            ui.label(text(
-                "Не удалось загрузить награды. Откройте день ещё раз, чтобы повторить.",
-                13.,
-                MUTED,
-            ));
+                dates.size().y + 2.
+            };
+        let top = rect.center().y - height / 2.;
+        let below = top + name.size().y + 2.;
+        ui.painter().galley(pos2(left, top), name, WHITE);
+        ui.painter().galley(pos2(left, below), dates, FAINT);
+        if full {
+            response.on_hover_text(format!("{campaign}\n{}", self::dates(window)));
         }
-        let gap = ui.spacing().item_spacing.x;
-        let columns = ((ui.available_width() + gap) / (MIN_WIDTH + gap))
-            .floor()
-            .max(1.) as usize;
-        for row in rewards.chunks(columns) {
-            ui.columns(columns, |cells| {
-                for (cell, reward) in cells.iter_mut().zip(row) {
-                    if reward_card(cell, reward, thumbnails, period, enabled)
-                        && let Some(id) = &reward.claim_id
-                    {
-                        action = Some(Command::Claim(vec![id.clone()]));
+
+        let body = |ui: &mut Ui| {
+            eframe::egui::Frame::new()
+                .inner_margin(eframe::egui::Margin {
+                    left: 12,
+                    right: 12,
+                    top: 2,
+                    bottom: 12,
+                })
+                .show(ui, |ui| {
+                    ui.spacing_mut().item_spacing.y = 8.;
+                    if loading || action.is_some() {
+                        ui.horizontal(|ui| {
+                            ui.add(Spinner::new().size(17.).color(LILAC));
+                            ui.label(text("Загружаю награды…", 13., MUTED));
+                        });
+                    } else if rewards.is_empty() {
+                        ui.label(text(
+                            "Не удалось загрузить награды. Откройте день ещё раз, чтобы повторить.",
+                            13.,
+                            MUTED,
+                        ));
                     }
-                }
-            });
-        }
-        if past_ready > 0
-            && let Some(cmd) = claim_all(ui, rewards, state)
-        {
-            action = Some(cmd);
-        }
+                    grid(ui, rewards, *period, state, thumbnails)
+                })
+                .inner
+        };
+        let claim = open
+            .show_body_unindented(ui, body)
+            .and_then(|body| body.inner);
+        action = claim.or(action.take());
     });
     action
 }
 
-fn claim_all(ui: &mut Ui, rewards: &[Reward], state: &Snapshot) -> Option<Command> {
-    let mut action = None;
+fn summary(period: Period, rewards: &[Reward]) -> (String, Color32) {
+    let claimed = rewards.iter().filter(|r| r.claimed).count();
     let ready = rewards.iter().filter(|r| r.ready()).count();
-    let enabled = !state.claiming && !state.busy && ready > 0;
-    ui.add_space(4.);
-    ui.horizontal(|ui| {
-        let button = claim_button("Забрать все", 132., enabled);
-        if ui.add_enabled(enabled, button).clicked() {
-            let ids = rewards
-                .iter()
-                .filter(|r| r.ready())
-                .filter_map(|r| r.claim_id.clone())
-                .collect();
-            action = Some(Command::Claim(ids));
+    match period {
+        _ if rewards.is_empty() => (String::new(), FAINT),
+        Period::Upcoming => (counted(rewards.len()), FAINT),
+        _ if ready > 0 => (format!("Можно забрать: {ready}"), GREEN),
+        _ if claimed == rewards.len() => ("Всё получено".into(), MUTED),
+        _ => (format!("Получено {claimed} из {}", rewards.len()), FAINT),
+    }
+}
+
+/// How many tiles fit in a row and how wide each of them is.
+fn columns(width: f32) -> (usize, f32) {
+    let count = ((width + GAP) / (TILE.x + GAP)).floor().max(1.);
+    (count as usize, (width - GAP * (count - 1.)) / count)
+}
+
+fn grid(
+    ui: &mut Ui,
+    rewards: &[Reward],
+    period: Period,
+    state: &Snapshot,
+    thumbnails: &mut Thumbnails,
+) -> Option<Command> {
+    if rewards.is_empty() {
+        return None;
+    }
+    let (columns, width) = columns(ui.available_width());
+    let rows = rewards.len().div_ceil(columns) as f32;
+    let size = vec2(ui.available_width(), rows * (TILE.y + GAP) - GAP);
+    let (rect, area) = ui.allocate_exact_size(size, Sense::hover());
+    let mut action = None;
+    for (i, reward) in rewards.iter().enumerate() {
+        let (row, column) = ((i / columns) as f32, (i % columns) as f32);
+        let corner = rect.min + vec2(column * (width + GAP), row * (TILE.y + GAP));
+        let cell = Rect::from_min_size(corner, vec2(width, TILE.y));
+        if !ui.is_rect_visible(cell) {
+            continue;
         }
-        if ready > 0 {
-            ui.label(text(format!("Доступно — {ready}"), 13., GREEN));
+        let response = ui.interact(cell, area.id.with(i), Sense::hover());
+        let enabled = !state.claiming && !state.busy;
+        if tile(ui, response, reward, period, enabled, thumbnails)
+            && let Some(id) = &reward.claim_id
+        {
+            action = Some(Command::Claim(vec![id.clone()]));
         }
-    });
+    }
     action
 }
 
-fn reward_card(
+/// Returns whether the reward should be claimed.
+fn tile(
     ui: &mut Ui,
+    response: Response,
     reward: &Reward,
-    thumbnails: &mut Thumbnails,
     period: Period,
     enabled: bool,
+    thumbnails: &mut Thumbnails,
 ) -> bool {
-    let show_claim = matches!(period, Period::Current | Period::Past)
-        && !reward.claimed
-        && (reward.ready() || (reward.required > 0 && reward.current >= reward.required));
-    let ready = show_claim && reward.ready();
+    let rect = response.rect;
+    let open = matches!(period, Period::Current | Period::Past);
+    let ready = open && reward.ready();
+    let p = ui.painter();
+    let (fill, edge) = if ready {
+        (
+            PANEL.lerp_to_gamma(GREEN, 0.06),
+            LINE.lerp_to_gamma(GREEN, 0.4),
+        )
+    } else if period == Period::Current {
+        (PANEL, LINE)
+    } else {
+        // Other days are already inside a card.
+        (RAISED.gamma_multiply(0.55), Color32::TRANSPARENT)
+    };
+    p.rect(
+        rect,
+        14,
+        fill,
+        Stroke::new(1.0_f32, edge),
+        StrokeKind::Inside,
+    );
+
+    let center = pos2(rect.center().x, rect.top() + 14. + ART / 2.);
+    let art = reward.image_urls.iter().find_map(|url| thumbnails.get(url));
+    if let Some(texture) = &art {
+        let fade = if reward.claimed { 0.5 } else { 1. };
+        Image::from_texture(texture)
+            .corner_radius(10)
+            .tint(Color32::WHITE.gamma_multiply(fade))
+            .paint_at(ui, Rect::from_center_size(center, fit(texture, ART)));
+    } else {
+        let slot = Rect::from_center_size(center, Vec2::splat(ART - 10.));
+        p.rect_filled(slot, 14, fill.lerp_to_gamma(BORDER, 0.45));
+        Icon::Gift.paint(p, center, 28., FAINT);
+    }
+    if reward.claimed {
+        let at = center + Vec2::splat(ART / 2. - 8.);
+        p.circle_filled(at, 11., PANEL);
+        p.circle_filled(at, 9., GREEN);
+        Icon::Check.paint(p, at, 12., BG);
+    }
+
+    let inner = rect.shrink2(vec2(12., 12.));
+    let color = if reward.claimed { MUTED } else { WHITE };
+    let mut job = LayoutJob::simple(reward.name.clone(), heading_font(13.), color, inner.width());
+    job.halign = Align::Center;
+    job.wrap = TextWrapping {
+        max_width: inner.width(),
+        max_rows: 2,
+        overflow_character: Some('…'),
+        ..Default::default()
+    };
+    let name = p.layout_job(job);
+    let elided = name.elided;
+    let y = rect.top() + 14. + ART + 25. - name.size().y / 2.;
+    p.galley(pos2(rect.center().x, y), name, color);
+
+    let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 28.), inner.max);
     let mut clicked = false;
-    Frame::new()
-        .fill(PANEL)
-        .corner_radius(16)
-        .inner_margin(Margin::symmetric(12, 11))
-        .show(ui, |ui| {
-            ui.take_available_width();
-            ui.horizontal(|ui| {
-                let has_image = progress_ring(ui, reward, thumbnails);
-                ui.vertical(|ui| {
-                    ui.spacing_mut().item_spacing.y = if show_claim { 2. } else { 3. };
-                    if !show_claim {
-                        ui.add_space(if reward.claimed || has_image { 4. } else { 13. });
-                    }
-                    ui.add(Label::new(title(&reward.name, 14., WHITE)).truncate());
-                    if reward.required > 0 {
-                        let minutes = format!("{} из {} мин", reward.current, reward.required);
-                        ui.add(Label::new(text(minutes, 12.5, MUTED)).truncate());
-                    }
-                    if reward.claimed {
-                        ui.label(text("Получено", 13., GREEN));
-                    } else if show_claim {
-                        ui.spacing_mut().interact_size.y = 24.;
-                        ui.spacing_mut().button_padding = vec2(10., 3.);
-                        let (fg, fill) = if ready { (BG, GREEN) } else { (WHITE, BORDER) };
-                        let button = Button::new(title("Забрать", 13., fg))
-                            .min_size(vec2(84., 24.))
-                            .corner_radius(12)
-                            .fill(fill);
-                        let response = ui.add_enabled(enabled && ready, button);
-                        if ready {
-                            clicked = response.clicked();
-                        } else {
-                            response.on_disabled_hover_text(
-                                "Время набрано. Twitch пока не подтвердил возможность получения. Проверьте награду в инвентаре Twitch.",
-                            );
-                        }
-                    } else if has_image {
-                        ui.label(title(percent(reward), 13., LILAC));
-                    }
-                });
+    let complete = reward.required > 0 && reward.current >= reward.required;
+    if reward.claimed {
+        caption(ui, foot, "Получено", GREEN);
+    } else if ready {
+        widgets::inside(ui, foot, widgets::from_left(), |ui| {
+            ui.add_enabled_ui(enabled, |ui| {
+                clicked = widgets::button(ui, Tone::Good, None, "Забрать", foot.size()).clicked();
             });
         });
+    } else if open && complete {
+        caption(ui, foot, "Ждём Twitch", MUTED);
+        ui.interact(foot, response.id.with("waiting"), Sense::hover())
+            .on_hover_text(
+                "Время набрано, но Twitch ещё не разрешил забрать награду. Проверьте её в инвентаре Twitch.",
+            );
+    } else if open && reward.required > 0 {
+        progress(ui, foot, reward, period);
+    } else if reward.required > 0 {
+        caption(ui, foot, &format!("{} мин", reward.required), FAINT);
+    }
+    if art.is_some() || elided {
+        response.on_hover_ui(|ui| preview(ui, reward, thumbnails));
+    }
     clicked
+}
+
+fn caption(ui: &Ui, foot: Rect, label: &str, color: Color32) {
+    ui.painter().text(
+        foot.center(),
+        Align2::CENTER_CENTER,
+        label,
+        heading_font(12.5),
+        color,
+    );
+}
+
+fn progress(ui: &Ui, foot: Rect, reward: &Reward, period: Period) {
+    let bar = Rect::from_min_max(pos2(foot.left(), foot.bottom() - 6.), foot.max);
+    let live = period == Period::Current;
+    let color = if live {
+        VIOLET.lerp_to_gamma(LILAC, 0.45)
+    } else {
+        FAINT
+    };
+    let fraction = reward.current as f32 / reward.required as f32;
+    widgets::progress(ui, bar, fraction, color);
+    let font = || FontId::proportional(12.);
+    let y = foot.top() + 10.;
+    let percent = line(ui, &percent(reward), font(), WHITE, foot.width());
+    let minutes = format!("{} из {} мин", reward.current, reward.required);
+    let minutes = line(ui, &minutes, font(), MUTED, foot.width());
+    let fits = minutes.size().x + percent.size().x + 6. <= foot.width();
+    let right = pos2(foot.right() - percent.size().x, y - percent.size().y / 2.);
+    let left = pos2(foot.left(), y - minutes.size().y / 2.);
+    ui.painter().galley(left, minutes, MUTED);
+    if fits {
+        ui.painter().galley(right, percent, WHITE);
+    }
 }
 
 fn percent(reward: &Reward) -> String {
@@ -434,106 +547,33 @@ fn fit(texture: &TextureHandle, side: f32) -> Vec2 {
     size * (side / size.x.max(size.y))
 }
 
-fn progress_ring(ui: &mut Ui, reward: &Reward, thumbnails: &mut Thumbnails) -> bool {
-    let (rect, response) = ui.allocate_exact_size(Vec2::splat(DIAMETER), Sense::hover());
-    if !ui.is_rect_visible(rect) {
-        return false;
-    }
-    let painter = ui.painter();
-    let center = rect.center();
-    let radius = (DIAMETER - RING_WIDTH) / 2.;
-    let accent = if reward.claimed {
-        BORDER.lerp_to_gamma(GREEN, 0.45)
-    } else if reward.ready() {
-        GREEN
+/// The full name and larger pictures of everything in the reward.
+fn preview(ui: &mut Ui, reward: &Reward, thumbnails: &mut Thumbnails) {
+    ui.set_max_width(280.);
+    ui.label(title(&reward.name, 14., WHITE));
+    let side = if reward.image_urls.len() > 1 {
+        80.
     } else {
-        VIOLET.lerp_to_gamma(LILAC, 0.4)
+        160.
     };
-    let stroke = Stroke::new(RING_WIDTH, accent);
-    let current = reward.current.min(reward.required);
-    painter.circle_filled(center, radius, BG.lerp_to_gamma(accent, 0.06));
-    if reward.claimed || reward.ready() || (reward.required > 0 && current == reward.required) {
-        painter.circle_stroke(center, radius, stroke);
-    } else {
-        painter.circle_stroke(center, radius, Stroke::new(RING_WIDTH, BORDER));
-        if current > 0 {
-            let fraction = current as f32 / reward.required as f32;
-            let steps = (64. * fraction).ceil() as usize;
-            let point = |i| {
-                center + Vec2::angled(TAU * fraction * i as f32 / steps as f32 - FRAC_PI_2) * radius
-            };
-            painter.line((0..=steps).map(point).collect(), stroke);
-            painter.circle_filled(point(0), RING_WIDTH / 2., accent);
-            painter.circle_filled(point(steps), RING_WIDTH / 2., accent);
+    ui.horizontal_wrapped(|ui| {
+        for url in &reward.image_urls {
+            if let Some(texture) = thumbnails.get(url) {
+                ui.add(
+                    Image::from_texture(&texture)
+                        .fit_to_exact_size(fit(&texture, side))
+                        .corner_radius(8),
+                );
+            }
         }
-    }
-
-    let art = reward.image_urls.iter().find_map(|url| thumbnails.get(url));
-    if let Some(texture) = &art {
-        Image::from_texture(texture)
-            .corner_radius(10)
-            .paint_at(ui, Rect::from_center_size(center, fit(texture, 43.)));
-        response.on_hover_ui(|ui| {
-            ui.set_max_width(280.);
-            ui.label(title(&reward.name, 15., WHITE));
-            let side = if reward.image_urls.len() > 1 {
-                80.
-            } else {
-                160.
-            };
-            ui.horizontal_wrapped(|ui| {
-                for url in &reward.image_urls {
-                    if let Some(texture) = thumbnails.get(url) {
-                        ui.add(
-                            Image::from_texture(&texture)
-                                .fit_to_exact_size(fit(&texture, side))
-                                .corner_radius(8),
-                        );
-                    }
-                }
-            });
-        });
-    }
-    if reward.claimed {
-        let (at, scale) = if art.is_some() {
-            let at = center + vec2(20., 20.);
-            painter.circle_filled(at, 11., PANEL);
-            painter.circle_filled(at, 9., GREEN);
-            (at, 0.5)
-        } else {
-            (center, 1.)
-        };
-        painter.line(
-            vec![
-                at + vec2(-9., 0.) * scale,
-                at + vec2(-3., 6.) * scale,
-                at + vec2(10., -7.) * scale,
-            ],
-            if art.is_some() {
-                Stroke::new(2.0_f32, BG)
-            } else {
-                Stroke::new(2.5_f32, GREEN)
-            },
-        );
-    } else if art.is_none() {
-        painter.text(
-            center,
-            Align2::CENTER_CENTER,
-            percent(reward),
-            heading_font(14.),
-            if reward.ready() { GREEN } else { LILAC },
-        );
-    }
-    art.is_some()
+    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::campaign::Day;
-    use eframe::egui::{
-        CentralPanel, Context, Event, FullOutput, PointerButton, Pos2, RawInput, Shape,
-    };
+    use crate::gui::probe::{Probe, click, labels};
+    use eframe::egui::{CentralPanel, Pos2};
 
     fn with_yesterday(rewards: Vec<Reward>) -> Snapshot {
         Snapshot {
@@ -551,79 +591,65 @@ mod tests {
         }
     }
 
-    fn render(
-        state: &Snapshot,
-        expanded: bool,
-    ) -> (FullOutput, impl Fn(Pos2) -> Option<Command> + '_) {
-        let ctx = Context::default();
-        super::super::configure(&ctx);
-        ctx.memory_mut(|m| m.set_everything_is_visible(expanded));
-        let frame = move |events| {
-            let input = RawInput {
-                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(680., 640.))),
-                events,
-                ..Default::default()
-            };
-            let mut action = None;
-            let output = ctx.run(input, |ctx| {
+    fn press(state: &Snapshot, expanded: bool, at: Option<Pos2>) -> Option<Command> {
+        let mut probe = Probe::new(680., 900.);
+        probe
+            .ctx
+            .memory_mut(|m| m.set_everything_is_visible(expanded));
+        let mut action = None;
+        for events in [vec![], at.map_or_else(Vec::new, click)] {
+            assert!(action.is_none());
+            probe.frame(events, |ctx| {
                 CentralPanel::default().show(ctx, |ui| {
-                    action = show(ui, state, &mut Thumbnails::default());
+                    let next = show(ui, state, &mut Thumbnails::default());
+                    action = next.or(action.take());
                 });
             });
-            (output, action)
-        };
-        let (output, action) = frame(vec![]);
-        assert!(action.is_none());
-        let click = move |pos| {
-            let button = |pressed| Event::PointerButton {
-                pos,
-                pressed,
-                button: PointerButton::Primary,
-                modifiers: Default::default(),
-            };
-            frame(vec![Event::PointerMoved(pos), button(true), button(false)]).1
-        };
-        (output, click)
+        }
+        action
     }
 
-    fn buttons(output: &FullOutput, label: &str) -> Vec<Pos2> {
-        output
-            .shapes
+    fn buttons(state: &Snapshot, expanded: bool, label: &str) -> Vec<Pos2> {
+        let mut probe = Probe::new(680., 900.);
+        probe
+            .ctx
+            .memory_mut(|m| m.set_everything_is_visible(expanded));
+        let output = probe.frame(vec![], |ctx| {
+            CentralPanel::default().show(ctx, |ui| {
+                assert!(show(ui, state, &mut Thumbnails::default()).is_none());
+            });
+        });
+        labels(&output, label)
             .iter()
-            .filter_map(|s| match &s.shape {
-                Shape::Text(t) if t.galley.text() == label => {
-                    Some(t.visual_bounding_rect().center())
-                }
-                _ => None,
-            })
+            .map(|rect| rect.center())
             .collect()
     }
 
     #[test]
-    fn all_days_checks_collapsed_campaigns_even_without_current_rewards() {
-        let click_global = |state: &Snapshot| {
-            let (output, click) = render(state, false);
-            assert!(buttons(&output, "Забрать все").is_empty());
-            let global = buttons(&output, "Забрать за все дни");
-            assert_eq!(global.len(), 1);
-            click(global[0])
+    fn unknown_past_days_can_be_checked_even_without_current_rewards() {
+        let check = |state: &Snapshot| {
+            assert!(buttons(state, false, "Забрать всё").is_empty());
+            let found = buttons(state, false, "Проверить и забрать");
+            assert_eq!(found.len(), 1);
+            press(state, false, Some(found[0]))
         };
         let mut state = with_yesterday(vec![]);
-        assert!(matches!(click_global(&state), Some(Command::ClaimAllDays)));
+        assert!(matches!(check(&state), Some(Command::ClaimAllDays)));
         state.claiming = true;
-        assert!(click_global(&state).is_none());
+        assert!(check(&state).is_none());
         state.claiming = false;
         state.busy = true;
-        assert!(click_global(&state).is_none());
+        assert!(check(&state).is_none());
         let claimed = Reward {
             claimed: true,
             ..Default::default()
         };
-        assert!(click_global(&with_yesterday(vec![claimed])).is_none());
+        let state = with_yesterday(vec![claimed]);
+        assert!(buttons(&state, false, "Проверить и забрать").is_empty());
     }
 
     #[test]
-    fn all_days_and_individual_day_buttons_have_distinct_scopes() {
+    fn everything_and_single_rewards_are_claimed_separately() {
         let reward = |id: &str| Reward {
             name: id.to_owned(),
             current: 60,
@@ -632,18 +658,38 @@ mod tests {
             ..Default::default()
         };
         let mut state = with_yesterday(vec![reward("first"), reward("second"), reward("")]);
+        // A ready reward is offered at the top even while its day is collapsed.
+        assert_eq!(buttons(&state, false, "Забрать всё").len(), 1);
+        assert!(buttons(&state, false, "Забрать").is_empty());
         state.rewards = vec![reward("today")];
-        let (output, click) = render(&state, true);
-        let global = buttons(&output, "Забрать за все дни");
-        let all = buttons(&output, "Забрать все");
-        let single = buttons(&output, "Забрать");
-        assert_eq!(global.len(), 1);
-        assert_eq!(all.len(), 2);
-        assert_eq!(single.len(), 4);
-        assert!(matches!(click(global[0]), Some(Command::ClaimAllDays)));
-        assert!(matches!(click(all[0]), Some(Command::Claim(ids)) if ids == ["today"]));
-        assert!(matches!(click(all[1]), Some(Command::Claim(ids)) if ids == ["first", "second"]));
-        assert!(matches!(click(single[1]), Some(Command::Claim(ids)) if ids == ["first"]));
-        assert!(click(single[3]).is_none());
+        let all = buttons(&state, true, "Забрать всё");
+        let single = buttons(&state, true, "Забрать");
+        assert_eq!((all.len(), single.len()), (1, 3));
+        assert_eq!(buttons(&state, true, "Ждём Twitch").len(), 1);
+        let press = |at| press(&state, true, Some(at));
+        assert!(matches!(press(all[0]), Some(Command::ClaimAllDays)));
+        for (at, id) in single.into_iter().zip(["today", "first", "second"]) {
+            assert!(matches!(press(at), Some(Command::Claim(ids)) if ids == [id]));
+        }
+    }
+
+    #[test]
+    fn dates_and_counts_read_naturally() {
+        let at = |s: &str| {
+            let naive = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M").unwrap();
+            naive.and_local_timezone(Local).unwrap()
+        };
+        let now = at("2027-01-01 12:00");
+        assert_eq!(moment(at("2026-12-31 20:05"), now), "31 дек, 20:05");
+        assert_eq!(moment(at("2026-05-09 10:00"), now), "9 мая 2026, 10:00");
+        for (count, label) in [
+            (1, "1 награда"),
+            (3, "3 награды"),
+            (5, "5 наград"),
+            (11, "11 наград"),
+            (21, "21 награда"),
+        ] {
+            assert_eq!(counted(count), label);
+        }
     }
 }

@@ -33,6 +33,17 @@ pub struct Release {
     digest: String,
 }
 
+#[cfg(test)]
+impl Release {
+    pub fn sample() -> Self {
+        Self {
+            version: Version::new(9, 10, 11),
+            bytes: 13_800_000,
+            digest: "a".repeat(64),
+        }
+    }
+}
+
 pub struct Archive {
     pub path: PathBuf,
     pub sha256: String,
