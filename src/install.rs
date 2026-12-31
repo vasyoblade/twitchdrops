@@ -1,4 +1,4 @@
-//! Replace only our running macOS bundle. The original ZIP stays in Downloads.
+//! Replace the running macOS bundle or its verified, non-translocated copy.
 use std::{
     env,
     ffi::{CString, c_char},
@@ -8,7 +8,7 @@ use std::{
         ffi::OsStrExt,
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
     },
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     process::{Command, Stdio},
 };
 
@@ -18,17 +18,104 @@ use semver::Version;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const EXECUTABLE: &str = "Contents/MacOS/drops";
+const TRANSLOCATION_HELP: &str = "macOS запустила временную копию Drops. Закройте её, оставьте одну копию Drops.app в «Программах» и откройте её оттуда через Finder.";
 
 fn bundle(exe: &Path) -> Result<&Path> {
-    ensure!(
-        !exe.components()
-            .any(|c| c.as_os_str() == "AppTranslocation"),
-        "macOS запустила Drops во временной папке. Перенесите приложение в «Программы» и откройте его заново."
-    );
     let app = exe.ancestors().nth(3).filter(|p| {
         p.extension().is_some_and(|e| e.eq_ignore_ascii_case("app")) && exe.ends_with(EXECUTABLE)
     });
     app.context("Автоустановка доступна при запуске из Drops.app. Для командной строки обновите программу вручную.")
+}
+
+fn translocated(exe: &Path) -> bool {
+    exe.components()
+        .any(|c| c.as_os_str() == "AppTranslocation")
+}
+
+fn candidates() -> Result<[PathBuf; 2]> {
+    let home = env::home_dir().context("Не найдена домашняя папка")?;
+    Ok([
+        PathBuf::from("/Applications/Drops.app"),
+        home.join("Applications/Drops.app"),
+    ])
+}
+
+// A missing directory is fine. Never follow a link, including a dangling one
+// in the other location, or silently skip a path we cannot inspect.
+fn unique_copy(paths: [PathBuf; 2]) -> Result<PathBuf> {
+    let mut found = None;
+    'candidate: for app in paths {
+        ensure!(app.is_absolute(), "Нужен полный путь к Drops");
+        let mut path = PathBuf::new();
+        for part in app.components() {
+            ensure!(
+                matches!(part, Component::RootDir | Component::Normal(_)),
+                "Недопустимый путь к Drops"
+            );
+            path.push(part);
+            match path.symlink_metadata() {
+                Ok(meta) => ensure!(meta.is_dir(), "Путь к Drops должен быть без ссылок"),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue 'candidate,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        ensure!(found.is_none(), "Обнаружены две копии Drops");
+        found = Some(app);
+    }
+    found.context("В «Программах» нет Drops.app")
+}
+
+fn check_contents(app: &Path) -> Result<()> {
+    let mut dirs = vec![app.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let kind = entry.file_type()?;
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else {
+                ensure!(
+                    kind.is_file(),
+                    "Внутри Drops.app найдена ссылка или специальный файл"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn translocated_copy(
+    exe: &Path,
+    paths: [PathBuf; 2],
+    check: impl FnOnce(&Path, &str) -> Result<()>,
+) -> Result<(PathBuf, String)> {
+    let target = unique_copy(paths)?;
+    let original = identity(&target)?;
+    check_contents(&target)?;
+    check(&target, VERSION)?;
+    ensure!(
+        crate::updates::sha256(&target.join(EXECUTABLE))? == crate::updates::sha256(exe)?,
+        "Установленная копия Drops отличается от запущенной"
+    );
+    ensure!(identity(&target)? == original, "Папка Drops изменилась");
+    Ok((target, original))
+}
+
+fn installation() -> Result<(PathBuf, String)> {
+    let exe = env::current_exe()?;
+    let app = bundle(&exe)?;
+    if translocated(&exe) {
+        return candidates()
+            .and_then(|paths| translocated_copy(&exe, paths, verify))
+            .context(TRANSLOCATION_HELP);
+    }
+    let original = identity(app)?;
+    verify(app, VERSION).context("Не удалось проверить установленную копию Drops")?;
+    Ok((app.to_path_buf(), original))
+}
+
+pub fn preflight() -> Result<()> {
+    installation().map(|_| ())
 }
 
 fn identity(dir: &Path) -> Result<String> {
@@ -197,10 +284,7 @@ pub fn prepare(archive: &Path, version: &str, sha256: &str) -> Result<Prepared> 
         release.pre.is_empty() && release.build.is_empty() && release > Version::parse(VERSION)?,
         "Для установки нужна более новая стабильная версия"
     );
-    let exe = env::current_exe()?;
-    let target = bundle(&exe)?.to_path_buf();
-    let original = identity(&target)?;
-    verify(&target, VERSION).context("Не удалось проверить установленную копию Drops")?;
+    let (target, original) = installation()?;
     let mut nonce = [0; 16];
     SystemRandom::new()
         .fill(&mut nonce)
@@ -265,6 +349,15 @@ fn swap(a: &Path, b: &Path) -> Result<()> {
 impl Prepared {
     pub fn install(mut self) -> Result<()> {
         let app = self.staging.join("Drops.app");
+        // Unpacking took place off-thread. Recheck both locations before the
+        // swap in case another copy or a link appeared during that time.
+        if translocated(&env::current_exe()?) {
+            let current = candidates()
+                .and_then(unique_copy)
+                .context(TRANSLOCATION_HELP)?;
+            ensure!(current == self.target, TRANSLOCATION_HELP);
+            check_contents(&current).context(TRANSLOCATION_HELP)?;
+        }
         ensure!(
             identity(&self.target)? == self.original && identity(&self.staging)? == self.staging_id,
             "Папка приложения изменилась во время обновления"
@@ -310,10 +403,21 @@ mod tests {
     #[ignore = "GitHub Actions supplies a freshly packaged universal ZIP"]
     fn packaged_update_is_installable() -> Result<()> {
         let work = PathBuf::from(env::var_os("DROPS_VERIFY").context("Нет папки проверки")?);
+        let work = work.canonicalize()?;
         let app = work.join("Drops.app");
         ensure!(!app.exists(), "Папка проверки должна быть пустой");
         unpack(&work, &app)?;
         verify(&app, VERSION)?;
+        // Exercise the actual codesign and digest checks on two independent
+        // copies of the signed release, without touching /Applications.
+        let running = work.join("AppTranslocation/id/d/Drops.app");
+        unpack(&work, &running)?;
+        let (target, _) = translocated_copy(
+            &running.join(EXECUTABLE),
+            [app.clone(), work.join("other/Drops.app")],
+            verify,
+        )?;
+        assert_eq!(target, app);
         Ok(())
     }
 
@@ -337,13 +441,101 @@ mod tests {
     fn only_replace_the_running_bundle_even_when_renamed() {
         let app = Path::new("/Users/me/Apps/My Drops.app");
         assert_eq!(bundle(&app.join(EXECUTABLE)).unwrap(), app);
+        assert!(!translocated(&app.join(EXECUTABLE)));
+        assert!(!translocated(Path::new(
+            "/tmp/AppTranslocation-copy/Drops.app"
+        )));
+        assert!(translocated(Path::new(
+            "/private/var/folders/user/AppTranslocation/id/d/Drops.app/Contents/MacOS/drops"
+        )));
         for path in [
             "/target/release/drops",
             "/tmp/Drops.app/Contents/MacOS/other",
             "/tmp/NotAnApp/Contents/MacOS/drops",
-            "/private/var/folders/user/AppTranslocation/id/d/Drops.app/Contents/MacOS/drops",
         ] {
             assert!(bundle(Path::new(path)).is_err());
         }
+    }
+
+    fn fake_installation(test: impl FnOnce(&Path, [PathBuf; 2]) -> Result<()>) -> Result<()> {
+        let root = env::temp_dir().canonicalize()?.join(format!(
+            "drops-install-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let exe = root
+            .join("AppTranslocation/id/d/Drops.app")
+            .join(EXECUTABLE);
+        fs::create_dir_all(exe.parent().unwrap())?;
+        fs::write(&exe, b"running")?;
+        let paths = [
+            root.join("Applications/Drops.app"),
+            root.join("Users/me/Applications/Drops.app"),
+        ];
+        let result = test(&exe, paths);
+        fs::remove_dir_all(root)?;
+        result
+    }
+
+    #[test]
+    fn translocation_requires_one_verified_identical_installation() -> Result<()> {
+        fake_installation(|exe, paths| {
+            let resolve = || {
+                translocated_copy(exe, paths.clone(), |_, version| {
+                    assert_eq!(version, VERSION);
+                    Ok(())
+                })
+            };
+            assert!(resolve().is_err());
+            for app in &paths {
+                let installed = app.join(EXECUTABLE);
+                fs::create_dir_all(installed.parent().unwrap())?;
+                fs::write(&installed, b"different")?;
+                assert!(resolve().is_err());
+                fs::copy(exe, &installed)?;
+                assert!(
+                    translocated_copy(exe, paths.clone(), |_, _| {
+                        anyhow::bail!("Invalid signature")
+                    })
+                    .is_err()
+                );
+                assert_eq!(resolve()?, (app.clone(), identity(app)?));
+                fs::remove_dir_all(app)?;
+            }
+            for app in &paths {
+                let installed = app.join(EXECUTABLE);
+                fs::create_dir_all(installed.parent().unwrap())?;
+                fs::copy(exe, installed)?;
+            }
+            assert!(resolve().is_err());
+            Ok(())
+        })
+    }
+
+    #[test]
+    fn translocation_rejects_links_even_in_the_other_location() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        fake_installation(|exe, paths| {
+            let resolve = || translocated_copy(exe, paths.clone(), |_, _| Ok(()));
+            let installed = paths[0].join(EXECUTABLE);
+            fs::create_dir_all(installed.parent().unwrap())?;
+            symlink(exe, &installed)?;
+            assert!(resolve().is_err());
+            fs::remove_file(&installed)?;
+            fs::copy(exe, installed)?;
+            let apps = paths[1].parent().unwrap();
+            fs::create_dir_all(apps.parent().unwrap())?;
+            symlink("missing", apps)?;
+            assert!(resolve().is_err());
+            fs::remove_file(apps)?;
+            fs::create_dir(apps)?;
+            symlink(bundle(exe)?, &paths[1])?;
+            assert!(resolve().is_err());
+            fs::remove_dir_all(&paths[0])?;
+            assert!(resolve().is_err());
+            Ok(())
+        })
     }
 }

@@ -49,6 +49,24 @@ enum Event {
     Saved(PathBuf),
 }
 
+fn prepare_update(release: &Release, emit: impl Fn(Event)) -> anyhow::Result<State> {
+    // Check the installation before touching the network or Downloads.
+    install::preflight()?;
+    let archive = updates::download(release, |done| {
+        emit(Event::State(if done == release.bytes {
+            State::Verifying
+        } else {
+            State::Downloading {
+                done,
+                total: release.bytes,
+            }
+        }));
+    })?;
+    emit(Event::Saved(archive.path.clone()));
+    let prepared = install::prepare(&archive.path, &release.version.to_string(), &archive.sha256)?;
+    Ok(State::Installing(prepared))
+}
+
 impl Updater {
     pub fn footer(&mut self, ui: &mut Ui) {
         let (label, hint, busy, fraction) = match &self.state {
@@ -68,9 +86,12 @@ impl Updater {
                 false,
                 None,
             ),
-            State::Downloading { done: 0, .. } => {
-                ("Загрузка".into(), "Начинаю загрузку…".into(), true, None)
-            }
+            State::Downloading { done: 0, .. } => (
+                "Проверка".into(),
+                "Проверяю установленную копию и подключение…".into(),
+                true,
+                None,
+            ),
             State::Downloading { done, total } => (
                 format!("{}%", done * 100 / total),
                 format!("Скачано {:.1} из {:.1} МиБ", mib(*done), mib(*total)),
@@ -143,25 +164,7 @@ impl Updater {
                     ctx.request_repaint();
                 };
                 let result = if let Some(release) = release {
-                    updates::download(&release, |done| {
-                        emit(Event::State(if done == release.bytes {
-                            State::Verifying
-                        } else {
-                            State::Downloading {
-                                done,
-                                total: release.bytes,
-                            }
-                        }));
-                    })
-                    .and_then(|archive| {
-                        emit(Event::Saved(archive.path.clone()));
-                        install::prepare(
-                            &archive.path,
-                            &release.version.to_string(),
-                            &archive.sha256,
-                        )
-                        .map(State::Installing)
-                    })
+                    prepare_update(&release, &emit)
                 } else {
                     updates::check().map(|r| r.map_or(State::Current, State::Available))
                 };
