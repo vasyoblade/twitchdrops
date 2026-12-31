@@ -330,7 +330,7 @@ fn suggestion(ui: &mut Ui, title: &str, cover: Option<&TextureHandle>, selected:
                 c + vec2(4., 1.),
                 c + vec2(8., 5.),
             ],
-            Stroke::new(1.3, MUTED),
+            Stroke::new(1.3_f32, MUTED),
         );
     }
     let left = art.right() + 9.;
