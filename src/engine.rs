@@ -55,6 +55,7 @@ pub struct Snapshot {
     pub limited_catalogue: bool,
     pub claiming: bool,
     pub claim_error: Option<String>,
+    pub claim_notice: Option<(Instant, String)>,
 }
 
 impl Snapshot {
@@ -75,6 +76,97 @@ impl Snapshot {
 
     fn complete(&self) -> bool {
         !self.rewards.is_empty() && self.rewards.iter().all(|r| r.claimed)
+    }
+
+    pub fn past_days(&self) -> impl Iterator<Item = &campaign::Day> {
+        self.other_days
+            .iter()
+            .filter(|day| day.period == Period::Past)
+    }
+
+    pub fn can_claim_all_days(&self) -> bool {
+        self.ready_ids().next().is_some()
+            || self
+                .past_days()
+                .any(|day| day.period.needs_preview(&day.rewards))
+    }
+
+    fn ready_ids(&self) -> impl Iterator<Item = &str> {
+        self.rewards
+            .iter()
+            .chain(self.past_days().flat_map(|day| &day.rewards))
+            .filter(|reward| reward.ready())
+            .filter_map(|reward| reward.claim_id.as_deref())
+    }
+
+    fn fill_preview(&mut self, id: &str, detail: &serde_json::Value) {
+        for day in Arc::make_mut(&mut self.other_days)
+            .iter_mut()
+            .filter(|day| day.window.campaign_id == id)
+        {
+            day.fill_preview(detail);
+        }
+    }
+
+    // A collapsed day may have only a date, or earned drops with missing IDs.
+    // Several days can share a campaign. Fetch its details once per click.
+    fn load_past_days(
+        &mut self,
+        cancel: &AtomicBool,
+        mut fetch: impl FnMut(&str) -> Result<serde_json::Value>,
+    ) -> usize {
+        let mut seen = HashSet::new();
+        let pending: Vec<_> = self
+            .past_days()
+            .filter(|day| day.period.needs_preview(&day.rewards))
+            .map(|day| day.window.campaign_id.as_str())
+            .filter(|id| seen.insert(*id))
+            .map(str::to_owned)
+            .collect();
+        let mut failed = 0;
+        for id in pending {
+            if cancel.load(Ordering::Acquire) {
+                break;
+            }
+            match fetch(&id) {
+                Ok(detail) => self.fill_preview(&id, &detail),
+                Err(_) => failed += 1,
+            }
+        }
+        failed
+    }
+
+    fn claim_all_days(
+        &mut self,
+        failed_previews: usize,
+        cancel: &AtomicBool,
+        mut claim: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        let ids: Vec<_> = self.ready_ids().map(str::to_owned).collect();
+        let mut received = 0;
+        let result = self.claim_selected(&ids, cancel, |id| {
+            claim(id)?;
+            received += 1;
+            Ok(())
+        });
+        if !cancel.load(Ordering::Acquire) {
+            let message = if received == 0 && failed_previews == 0 && result.is_ok() {
+                "Доступных наград нет.".to_owned()
+            } else {
+                format!("Twitch подтвердил получение наград — {received}")
+            };
+            self.claim_notice = Some((Instant::now(), message));
+        }
+        if failed_previews > 0 {
+            let message = format!(
+                "Не удалось проверить кампании Twitch ({failed_previews}). Повторите сбор."
+            );
+            return Err(match result {
+                Ok(()) => anyhow::anyhow!(message),
+                Err(error) => error.context(message),
+            });
+        }
+        result
     }
 
     fn claim_selected(
@@ -99,7 +191,6 @@ impl Snapshot {
             .chain(self.other_days.iter().flat_map(|day| &day.rewards))
             .filter(|r| r.claimed && r.claim_id.is_some())
             .collect();
-        let mut available = false;
         for reward in rewards.iter_mut().chain(
             days.iter_mut()
                 .filter(|day| day.period == Period::Past)
@@ -116,7 +207,6 @@ impl Snapshot {
                 reward.claim_id.clone_from(&old.claim_id);
                 reward.needs_instance = false;
             }
-            available |= reward.ready();
         }
         let changed = self
             .rewards
@@ -125,7 +215,7 @@ impl Snapshot {
             .ne(rewards.iter().map(Reward::progress));
         self.rewards = rewards;
         self.other_days = days.into();
-        if !available {
+        if !self.can_claim_all_days() {
             self.claim_error = None;
         }
         changed
@@ -138,7 +228,14 @@ pub enum Command {
     Start { category: String, claim: bool },
     Preview(String),
     Claim(Vec<String>),
+    ClaimAllDays,
     Stop,
+}
+
+impl Command {
+    fn is_claim(&self) -> bool {
+        matches!(self, Self::Claim(_) | Self::ClaimAllDays)
+    }
 }
 
 use std::{
@@ -229,7 +326,7 @@ impl Engine {
     }
 
     pub fn send(&self, command: Command) {
-        if matches!(command, Command::Claim(_)) && self.claiming.swap(true, Ordering::AcqRel) {
+        if command.is_claim() && self.claiming.swap(true, Ordering::AcqRel) {
             return;
         }
         if matches!(command, Command::Stop | Command::Logout) {
@@ -263,6 +360,25 @@ enum Mode {
     Idle,
     Login(Challenge, Instant),
     Watch(Box<Job>),
+}
+
+impl Mode {
+    fn campaign_details(&mut self, api: &mut Api, id: &str) -> Result<serde_json::Value> {
+        let detail = api.campaign_details(id)?;
+        ensure!(
+            detail["timeBasedDrops"].is_array(),
+            "Нет списка наград Twitch"
+        );
+        if let Self::Watch(job) = self
+            && let Some(summary) = job.details.iter_mut().find(|s| {
+                s["id"] == id
+                    && matches!(s["status"].as_str(), Some("UPCOMING" | "EXPIRED" | "ENDED"))
+            })
+        {
+            summary["timeBasedDrops"] = detail["timeBasedDrops"].clone();
+        }
+        Ok(detail)
+    }
 }
 
 fn publish(state: &mut Snapshot, shared: &Shared, api: &Api) {
@@ -311,7 +427,7 @@ fn worker(
         };
         if let Some(cmd) = command {
             // Inventory actions leave the current session and channel in place.
-            if !matches!(cmd, Command::Claim(_) | Command::Preview(_)) {
+            if !cmd.is_claim() && !matches!(cmd, Command::Preview(_)) {
                 cancel.store(false, Ordering::Release);
                 mode = Mode::Idle;
                 state.busy = false;
@@ -336,35 +452,23 @@ fn worker(
                     let started = Instant::now();
                     state.loading_day = Some(id.clone());
                     publish(&mut state, &shared, &api);
-                    if let Ok(detail) = api.campaign_details(&id)
-                        && detail["timeBasedDrops"].is_array()
-                    {
-                        for day in Arc::make_mut(&mut state.other_days)
-                            .iter_mut()
-                            .filter(|day| day.window.campaign_id == id)
-                        {
-                            day.fill_preview(&detail);
-                        }
-                        if let Mode::Watch(job) = &mut mode
-                            && let Some(summary) = job.details.iter_mut().find(|s| {
-                                s["id"] == id
-                                    && matches!(
-                                        s["status"].as_str(),
-                                        Some("UPCOMING" | "EXPIRED" | "ENDED")
-                                    )
-                            })
-                        {
-                            summary["timeBasedDrops"] = detail["timeBasedDrops"].clone();
-                        }
+                    if let Ok(detail) = mode.campaign_details(&mut api, &id) {
+                        state.fill_preview(&id, &detail);
                     }
                     state.loading_day = None;
                     wait = wait.saturating_sub(started.elapsed());
                 }
-                Command::Claim(ids) => {
+                Command::Claim(_) | Command::ClaimAllDays => {
                     if api.account.is_some() && !cancel.load(Ordering::Acquire) {
-                        let result = api
-                            .validate()
-                            .and_then(|()| state.claim_selected(&ids, cancel, |id| api.claim(id)));
+                        state.claim_notice = None;
+                        let result = api.validate().and_then(|()| {
+                            if let Command::Claim(ids) = cmd {
+                                return state.claim_selected(&ids, cancel, |id| api.claim(id));
+                            }
+                            let failed = state
+                                .load_past_days(cancel, |id| mode.campaign_details(&mut api, id));
+                            state.claim_all_days(failed, cancel, |id| api.claim(id))
+                        });
                         state.claim_error = result.err().map(|err| format!("{err:#}"));
                         if api.account.is_none() {
                             mode = Mode::Idle;
@@ -979,6 +1083,121 @@ mod tests {
         assert!(!state.other_days[0].rewards[0].ready());
     }
 
+    fn day(period: Period, id: &str, rewards: Vec<Reward>) -> campaign::Day {
+        campaign::Day {
+            period,
+            campaign: id.into(),
+            window: campaign::Window {
+                campaign_id: id.into(),
+                ..Default::default()
+            },
+            rewards,
+        }
+    }
+
+    #[test]
+    fn all_days_resolves_collapsed_campaigns_once_and_claims_unique_earned_instances() {
+        let missing = Reward {
+            drop_id: "r".into(),
+            claim_id: None,
+            needs_instance: true,
+            ..available("unused")
+        };
+        let mut state = Snapshot {
+            rewards: vec![
+                available("now"),
+                Reward {
+                    claimed: true,
+                    ..available("done")
+                },
+            ],
+            other_days: vec![
+                day(Period::Past, "known", vec![available("old")]),
+                day(Period::Past, "hidden", vec![]),
+                day(Period::Past, "hidden", vec![missing]),
+                day(Period::Upcoming, "future", vec![available("future")]),
+                day(Period::Received, "receipts", vec![available("receipt")]),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let mut fetches = Vec::new();
+        let failed = state.load_past_days(&cancel, |id| {
+            fetches.push(id.to_owned());
+            Ok(json!({"id":id, "status":"ENDED", "timeBasedDrops":[
+                {"id":"r", "requiredMinutesWatched":60,
+                 "self":{"currentMinutesWatched":60,"isClaimed":false,"dropInstanceID":"earned"}},
+                {"id":"s", "requiredMinutesWatched":60,
+                 "self":{"currentMinutesWatched":20,"isClaimed":false,"dropInstanceID":"short"}}
+            ]}))
+        });
+        assert_eq!(fetches, ["hidden"]);
+        let mut requests = Vec::new();
+        state
+            .claim_all_days(failed, &cancel, |id| {
+                requests.push(id.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(requests, ["now", "old", "earned"]);
+        assert!(state.other_days[1].rewards[0].claimed);
+        assert!(state.other_days[2].rewards[0].claimed);
+        assert!(!state.can_claim_all_days());
+        assert!(state.claim_notice.unwrap().1.ends_with('3'));
+    }
+
+    #[test]
+    fn all_days_keeps_partial_success_and_retries_only_unresolved_campaigns() {
+        let mut state = Snapshot {
+            other_days: vec![
+                day(Period::Past, "failed", vec![]),
+                day(Period::Past, "loaded", vec![available("old")]),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let failed = state.load_past_days(&cancel, |_| anyhow::bail!("offline"));
+        assert_eq!(failed, 1);
+        assert!(state.claim_all_days(failed, &cancel, |_| Ok(())).is_err());
+        assert!(state.other_days[1].rewards[0].claimed);
+        assert!(state.can_claim_all_days());
+        let failed = state.load_past_days(&cancel, |id| {
+            assert_eq!(id, "failed");
+            Ok(json!({"id":id, "timeBasedDrops":[
+                {"id":"r","requiredMinutesWatched":60,"self":{"isClaimed":true}}
+            ]}))
+        });
+        state
+            .claim_all_days(failed, &cancel, |_| panic!("duplicate claim"))
+            .unwrap();
+        assert!(!state.can_claim_all_days());
+    }
+
+    #[test]
+    fn stop_during_all_days_lookup_skips_remaining_requests() {
+        let mut state = Snapshot {
+            rewards: vec![available("now")],
+            other_days: vec![
+                day(Period::Past, "a", vec![]),
+                day(Period::Past, "b", vec![]),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let cancel = AtomicBool::new(false);
+        let failed = state.load_past_days(&cancel, |id| {
+            assert_eq!(id, "a");
+            cancel.store(true, Ordering::Release);
+            Ok(json!({"id":id, "timeBasedDrops":[]}))
+        });
+        state
+            .claim_all_days(failed, &cancel, |_| panic!("cancelled"))
+            .unwrap();
+        assert!(state.rewards[0].ready() && state.claim_notice.is_none());
+    }
+
     #[test]
     fn only_one_manual_claim_is_queued_at_a_time() {
         let (tx, rx) = mpsc::channel();
@@ -990,12 +1209,18 @@ mod tests {
         };
         engine.send(Command::Claim(vec!["a".into()]));
         engine.send(Command::Claim(vec!["a".into(), "b".into()]));
+        engine.send(Command::ClaimAllDays);
         assert!(engine.snapshot().claiming);
         assert!(matches!(rx.try_recv(), Ok(Command::Claim(ids)) if ids == ["a"]));
         assert!(rx.try_recv().is_err());
         engine.claiming.store(false, Ordering::Release);
         engine.send(Command::Claim(vec!["b".into()]));
         assert!(matches!(rx.try_recv(), Ok(Command::Claim(ids)) if ids == ["b"]));
+        engine.claiming.store(false, Ordering::Release);
+        engine.send(Command::ClaimAllDays);
+        engine.send(Command::Claim(vec!["b".into()]));
+        assert!(matches!(rx.try_recv(), Ok(Command::ClaimAllDays)));
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

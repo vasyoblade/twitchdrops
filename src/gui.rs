@@ -208,24 +208,22 @@ impl View {
             .exact_width(258.)
             .frame(Frame::new().fill(PANEL).inner_margin(22))
             .show(ctx, |ui| {
-                let height = (ui.available_height() - 42.).max(0.);
+                let footer = if cfg!(target_os = "macos") { 68. } else { 42. };
+                let height = (ui.available_height() - footer).max(0.);
                 ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
                     egui::ScrollArea::vertical()
                         .id_salt("settings")
                         .auto_shrink([false, false])
                         .show(ui, |ui| action = self.controls(ui, state));
                 });
-                ui.horizontal(|ui| {
-                    ui.label(text(
-                        concat!("Версия ", env!("CARGO_PKG_VERSION")),
-                        13.,
-                        MUTED,
-                    ));
-                    #[cfg(target_os = "macos")]
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        self.updater.button(ui);
-                    });
-                });
+                ui.spacing_mut().item_spacing.y = 3.;
+                ui.label(text(
+                    concat!("Версия ", env!("CARGO_PKG_VERSION")),
+                    13.,
+                    MUTED,
+                ));
+                #[cfg(target_os = "macos")]
+                self.updater.button(ui);
             });
 
         egui::CentralPanel::default()
@@ -543,30 +541,6 @@ fn dashboard(ui: &mut Ui, state: &Snapshot, thumbnails: &mut Thumbnails) -> Opti
         });
     });
     ui.add_space(16.);
-    ui.horizontal(|ui| {
-        ui.label(text("Награды", 21., WHITE).strong());
-        if !state.rewards.is_empty() {
-            let claimed = state.rewards.iter().filter(|r| r.claimed).count();
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(text(
-                    format!("Получено {claimed} из {}", state.rewards.len()),
-                    14.,
-                    MUTED,
-                ));
-            });
-        }
-    });
-    if state.rewards.is_empty() && state.other_days.is_empty() {
-        ui.label(text(
-            if state.running || state.updated.is_some() {
-                "Для этой категории пока нет данных о наградах."
-            } else {
-                "Укажите категорию и начните фарм, чтобы увидеть доступные награды."
-            },
-            15.,
-            MUTED,
-        ));
-    }
     rewards::show(ui, state, thumbnails)
 }
 

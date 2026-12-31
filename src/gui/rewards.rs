@@ -1,9 +1,12 @@
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::{
+    f32::consts::{FRAC_PI_2, TAU},
+    time::Duration,
+};
 
 use chrono::Local;
 use eframe::egui::{
-    Align2, Button, CollapsingHeader, Color32, FontId, Frame, Image, Label, Margin, Rect, Sense,
-    Stroke, TextureHandle, Ui, Vec2, WidgetInfo, WidgetType,
+    Align, Align2, Button, CollapsingHeader, Color32, FontId, Frame, Image, Label, Layout, Margin,
+    Rect, Sense, Stroke, TextureHandle, Ui, Vec2, WidgetInfo, WidgetType,
     collapsing_header::CollapsingState,
     text::{LayoutJob, TextWrapping},
     vec2,
@@ -17,8 +20,68 @@ const MIN_WIDTH: f32 = 192.;
 const DIAMETER: f32 = 62.;
 const GOLD: Color32 = Color32::from_rgb(255, 202, 109);
 
-pub(super) fn show(ui: &mut Ui, state: &Snapshot, thumbnails: &mut Thumbnails) -> Option<Command> {
+fn heading(ui: &mut Ui, state: &Snapshot) -> Option<Command> {
     let mut action = None;
+    let has_past = state.past_days().next().is_some();
+    ui.horizontal(|ui| {
+        ui.label(text("Награды", 21., WHITE).strong());
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if has_past {
+                let enabled = !state.claiming && !state.busy && state.can_claim_all_days();
+                let button = Button::new(text("Забрать за все дни", 14., WHITE).strong())
+                    .min_size(vec2(160., 34.))
+                    .fill(VIOLET);
+                if ui
+                    .add_enabled(enabled, button)
+                    .on_hover_text("Забрать награды этой игры за сегодня и все прошлые дни, включая свёрнутые.")
+                    .on_disabled_hover_text("Нет доступных наград или сбор уже идёт.")
+                    .clicked()
+                {
+                    action = Some(Command::ClaimAllDays);
+                }
+            }
+            if !state.rewards.is_empty() {
+                let claimed = state.rewards.iter().filter(|r| r.claimed).count();
+                let label = if has_past { "Сегодня" } else { "Получено" };
+                ui.label(text(
+                    format!("{label} {claimed} из {}", state.rewards.len()),
+                    14.,
+                    MUTED,
+                ));
+            }
+        });
+    });
+    if state.rewards.is_empty() && state.other_days.is_empty() {
+        ui.label(text(
+            if state.running || state.updated.is_some() {
+                "Для этой категории пока нет данных о наградах."
+            } else {
+                "Укажите категорию и начните фарм, чтобы увидеть доступные награды."
+            },
+            15.,
+            MUTED,
+        ));
+    }
+    if state.claiming {
+        ui.horizontal(|ui| {
+            ui.spinner();
+            ui.label(text("Получаем награды…", 13., LILAC));
+        });
+    } else {
+        if let Some((at, notice)) = &state.claim_notice
+            && at.elapsed() < Duration::from_secs(8)
+        {
+            ui.label(text(notice, 13., LILAC));
+        }
+        if let Some(error) = &state.claim_error {
+            ui.label(text(error, 13., CORAL));
+        }
+    }
+    action
+}
+
+pub(super) fn show(ui: &mut Ui, state: &Snapshot, thumbnails: &mut Thumbnails) -> Option<Command> {
+    let mut action = heading(ui, state);
     for group in state
         .rewards
         .chunk_by(|a, b| a.campaign == b.campaign && a.window == b.window)
@@ -37,14 +100,6 @@ pub(super) fn show(ui: &mut Ui, state: &Snapshot, thumbnails: &mut Thumbnails) -
     }
     if !state.rewards.is_empty() {
         action = claim_all(ui, &state.rewards, state).or(action);
-    }
-    if state.claiming {
-        ui.horizontal(|ui| {
-            ui.spinner();
-            ui.label(text("Получаем награды…", 13., LILAC));
-        });
-    } else if let Some(error) = &state.claim_error {
-        ui.label(text(error, 13., CORAL));
     }
 
     let has_days = !state.other_days.is_empty();
@@ -442,31 +497,33 @@ fn progress_ring(
 mod tests {
     use super::*;
     use crate::campaign::Day;
-    use eframe::egui::{CentralPanel, Context, Event, PointerButton, Pos2, RawInput, Shape};
+    use eframe::egui::{
+        CentralPanel, Context, Event, FullOutput, PointerButton, Pos2, RawInput, Shape,
+    };
 
-    #[test]
-    fn past_day_buttons_only_request_that_days_available_rewards() {
-        let reward = |id: &str| Reward {
-            name: id.to_owned(),
-            current: 60,
-            required: 60,
-            claim_id: (!id.is_empty()).then(|| id.to_owned()),
-            ..Default::default()
-        };
-        let state = Snapshot {
-            rewards: vec![reward("today")],
+    fn with_yesterday(rewards: Vec<Reward>) -> Snapshot {
+        Snapshot {
             other_days: vec![Day {
                 period: Period::Past,
                 campaign: "Yesterday".into(),
-                window: Window::default(),
-                rewards: vec![reward("first"), reward("second"), reward("")],
+                window: Window {
+                    campaign_id: "past".into(),
+                    ..Default::default()
+                },
+                rewards,
             }]
             .into(),
             ..Default::default()
-        };
+        }
+    }
+
+    fn render(
+        state: &Snapshot,
+        expanded: bool,
+    ) -> (FullOutput, impl Fn(Pos2) -> Option<Command> + '_) {
         let ctx = Context::default();
-        ctx.memory_mut(|m| m.set_everything_is_visible(true));
-        let frame = |events| {
+        ctx.memory_mut(|m| m.set_everything_is_visible(expanded));
+        let frame = move |events| {
             let input = RawInput {
                 screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(680., 640.))),
                 events,
@@ -475,29 +532,14 @@ mod tests {
             let mut action = None;
             let output = ctx.run(input, |ctx| {
                 CentralPanel::default().show(ctx, |ui| {
-                    action = show(ui, &state, &mut Thumbnails::default());
+                    action = show(ui, state, &mut Thumbnails::default());
                 });
             });
             (output, action)
         };
-        let (output, _) = frame(vec![]);
-        let buttons = |label: &str| {
-            output
-                .shapes
-                .iter()
-                .filter_map(|s| match &s.shape {
-                    Shape::Text(t) if t.galley.text() == label => {
-                        Some(t.visual_bounding_rect().center())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        let all = buttons("Забрать все");
-        let single = buttons("Забрать");
-        assert_eq!(all.len(), 2);
-        assert_eq!(single.len(), 4);
-        let click = |pos| {
+        let (output, action) = frame(vec![]);
+        assert!(action.is_none());
+        let click = move |pos| {
             let button = |pressed| Event::PointerButton {
                 pos,
                 pressed,
@@ -506,6 +548,65 @@ mod tests {
             };
             frame(vec![Event::PointerMoved(pos), button(true), button(false)]).1
         };
+        (output, click)
+    }
+
+    fn buttons(output: &FullOutput, label: &str) -> Vec<Pos2> {
+        output
+            .shapes
+            .iter()
+            .filter_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.text() == label => {
+                    Some(t.visual_bounding_rect().center())
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn all_days_checks_collapsed_campaigns_even_without_current_rewards() {
+        let click_global = |state: &Snapshot| {
+            let (output, click) = render(state, false);
+            assert!(buttons(&output, "Забрать все").is_empty());
+            let global = buttons(&output, "Забрать за все дни");
+            assert_eq!(global.len(), 1);
+            click(global[0])
+        };
+        let mut state = with_yesterday(vec![]);
+        assert!(matches!(click_global(&state), Some(Command::ClaimAllDays)));
+        state.claiming = true;
+        assert!(click_global(&state).is_none());
+        state.claiming = false;
+        state.busy = true;
+        assert!(click_global(&state).is_none());
+        let claimed = Reward {
+            claimed: true,
+            ..Default::default()
+        };
+        assert!(click_global(&with_yesterday(vec![claimed])).is_none());
+    }
+
+    #[test]
+    fn all_days_and_individual_day_buttons_have_distinct_scopes() {
+        let reward = |id: &str| Reward {
+            name: id.to_owned(),
+            current: 60,
+            required: 60,
+            claim_id: (!id.is_empty()).then(|| id.to_owned()),
+            ..Default::default()
+        };
+        let mut state = with_yesterday(vec![reward("first"), reward("second"), reward("")]);
+        state.rewards = vec![reward("today")];
+        let (output, click) = render(&state, true);
+        let global = buttons(&output, "Забрать за все дни");
+        let all = buttons(&output, "Забрать все");
+        let single = buttons(&output, "Забрать");
+        assert_eq!(global.len(), 1);
+        assert_eq!(all.len(), 2);
+        assert_eq!(single.len(), 4);
+        assert!(matches!(click(global[0]), Some(Command::ClaimAllDays)));
+        assert!(matches!(click(all[0]), Some(Command::Claim(ids)) if ids == ["today"]));
         assert!(matches!(click(all[1]), Some(Command::Claim(ids)) if ids == ["first", "second"]));
         assert!(matches!(click(single[1]), Some(Command::Claim(ids)) if ids == ["first"]));
         assert!(click(single[3]).is_none());
