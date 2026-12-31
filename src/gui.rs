@@ -6,29 +6,35 @@ use std::{
 };
 
 use eframe::egui::{
-    self, Align, Button, Color32, Context, FontId, Frame, Label, Layout, Margin, RichText, Sense,
+    self, Button, Color32, Context, FontFamily, FontId, Frame, Label, Margin, RichText, Sense,
     Stroke, Ui, vec2,
 };
 
 mod category;
+mod icon;
 mod rewards;
+mod session;
+mod sidebar;
 mod thumbnails;
 #[cfg(any(target_os = "macos", windows))]
 mod updater;
 use crate::engine::{Command, Engine, Snapshot};
 use crate::search::Search;
 use category::CategoryField;
+use icon::Icon;
 use thumbnails::Thumbnails;
 
-const BG: Color32 = Color32::from_rgb(16, 16, 23);
-const PANEL: Color32 = Color32::from_rgb(25, 25, 35);
-const BORDER: Color32 = Color32::from_rgb(53, 52, 68);
-const WHITE: Color32 = Color32::from_rgb(247, 246, 255);
-const MUTED: Color32 = Color32::from_rgb(168, 168, 189);
-const VIOLET: Color32 = Color32::from_rgb(128, 78, 237);
-const LILAC: Color32 = Color32::from_rgb(192, 164, 255);
-const GREEN: Color32 = Color32::from_rgb(85, 222, 174);
-const CORAL: Color32 = Color32::from_rgb(255, 144, 156);
+const BG: Color32 = Color32::from_rgb(23, 23, 30);
+const SIDEBAR: Color32 = Color32::from_rgb(15, 15, 21);
+const PANEL: Color32 = Color32::from_rgb(32, 32, 42);
+const RAISED: Color32 = Color32::from_rgb(42, 42, 54);
+const BORDER: Color32 = Color32::from_rgb(58, 58, 72);
+const WHITE: Color32 = Color32::from_rgb(246, 246, 253);
+const MUTED: Color32 = Color32::from_rgb(175, 175, 195);
+const VIOLET: Color32 = Color32::from_rgb(132, 74, 240);
+const LILAC: Color32 = Color32::from_rgb(190, 168, 255);
+const GREEN: Color32 = Color32::from_rgb(90, 222, 183);
+const CORAL: Color32 = Color32::from_rgb(255, 142, 162);
 const VERSION_LABEL: &str = concat!("Версия ", env!("CARGO_PKG_VERSION"));
 const ICON_PNG: &[u8] = include_bytes!("../assets/drops.png");
 
@@ -119,6 +125,28 @@ impl eframe::App for App {
 
 fn configure(ctx: &Context) {
     ctx.set_theme(egui::Theme::Dark);
+    let mut fonts = egui::FontDefinitions::default();
+    let fallback = fonts.families[&FontFamily::Proportional].clone();
+    for (family, name, data) in [
+        (
+            FontFamily::Proportional,
+            "Inter",
+            &include_bytes!("../assets/inter/Inter-Regular.ttf")[..],
+        ),
+        (
+            semibold(),
+            "Inter SemiBold",
+            &include_bytes!("../assets/inter/Inter-SemiBold.ttf")[..],
+        ),
+    ] {
+        fonts
+            .font_data
+            .insert(name.into(), egui::FontData::from_static(data).into());
+        let mut names = fallback.clone();
+        names.insert(0, name.into());
+        fonts.families.insert(family, names);
+    }
+    ctx.set_fonts(fonts);
     ctx.style_mut(|style| {
         style.spacing.item_spacing = vec2(10., 8.);
         style.spacing.button_padding = vec2(12., 8.);
@@ -128,16 +156,23 @@ fn configure(ctx: &Context) {
         style
             .text_styles
             .insert(egui::TextStyle::Body, FontId::proportional(15.));
+        style
+            .text_styles
+            .insert(egui::TextStyle::Button, heading_font(14.));
         style.visuals.override_text_color = Some(WHITE);
+        style.visuals.weak_text_color = Some(MUTED);
         style.visuals.panel_fill = BG;
-        style.visuals.text_edit_bg_color = Some(BG);
+        style.visuals.text_edit_bg_color = Some(RAISED);
         style.visuals.hyperlink_color = LILAC;
         style.visuals.selection.bg_fill = VIOLET;
-        style.visuals.selection.stroke = Stroke::new(1.7_f32, Color32::WHITE);
+        style.visuals.selection.stroke = Stroke::new(1.5_f32, LILAC);
+        style.visuals.interact_cursor = Some(egui::CursorIcon::PointingHand);
         let widgets = &mut style.visuals.widgets;
         widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-        widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
-        widgets.inactive.weak_bg_fill = BORDER;
+        widgets.inactive.bg_stroke = Stroke::NONE;
+        widgets.inactive.weak_bg_fill = RAISED;
+        widgets.hovered.weak_bg_fill = BORDER;
+        widgets.active.weak_bg_fill = BORDER.lerp_to_gamma(VIOLET, 0.3);
         widgets.hovered.bg_stroke = Stroke::new(1.0_f32, LILAC);
         widgets.active.bg_stroke = Stroke::new(1.0_f32, LILAC);
         for widget in [
@@ -145,7 +180,8 @@ fn configure(ctx: &Context) {
             &mut widgets.hovered,
             &mut widgets.active,
         ] {
-            widget.corner_radius = 8.into();
+            widget.corner_radius = 24.into();
+            widget.expansion = 0.;
             widget.fg_stroke = Stroke::new(1.8_f32, WHITE);
         }
     });
@@ -155,24 +191,48 @@ fn text(s: impl Into<String>, size: f32, color: Color32) -> RichText {
     RichText::new(s).size(size).color(color)
 }
 
-fn card() -> Frame {
-    Frame::new()
-        .inner_margin(18)
-        .fill(PANEL)
-        .corner_radius(14)
-        .stroke(Stroke::new(1.0_f32, BORDER))
+fn heading_font(size: f32) -> FontId {
+    FontId::new(size, semibold())
+}
+
+fn semibold() -> FontFamily {
+    FontFamily::Name("semibold".into())
+}
+
+fn title(s: impl Into<String>, size: f32, color: Color32) -> RichText {
+    RichText::new(s).font(heading_font(size)).color(color)
 }
 
 fn primary(label: &str, width: f32) -> Button<'static> {
-    Button::new(text(label, 15., Color32::WHITE).strong())
+    Button::new(title(label, 15., Color32::WHITE))
         .fill(VIOLET)
         .min_size(vec2(width, 42.))
-        .corner_radius(9)
+        .corner_radius(22)
 }
 
-fn dot(ui: &mut Ui, color: Color32) {
-    let (rect, _) = ui.allocate_exact_size(vec2(10., 10.), Sense::hover());
-    ui.painter().circle_filled(rect.center(), 4., color);
+fn version_label(ui: &mut Ui) {
+    let response = ui
+        .add(Label::new(text(VERSION_LABEL, 13., MUTED)).sense(Sense::click()))
+        .on_hover_text("О Drops и лицензия шрифта");
+    egui::Popup::from_toggle_button_response(&response)
+        .width(380.)
+        .show(|ui| {
+            ui.label(title(
+                concat!("Drops ", env!("CARGO_PKG_VERSION")),
+                17.,
+                WHITE,
+            ));
+            ui.hyperlink_to("Шрифт Inter", "https://rsms.me/inter/");
+            egui::ScrollArea::vertical()
+                .max_height(250.)
+                .show(ui, |ui| {
+                    ui.label(text(
+                        include_str!("../assets/inter/LICENSE.txt"),
+                        13.,
+                        MUTED,
+                    ));
+                });
+        });
 }
 
 struct View {
@@ -222,9 +282,14 @@ impl View {
         let mut action = None;
         egui::SidePanel::left("controls")
             .resizable(false)
-            .exact_width(258.)
-            .frame(Frame::new().fill(PANEL).inner_margin(22))
+            .exact_width(274.)
+            .frame(
+                Frame::new()
+                    .fill(SIDEBAR)
+                    .inner_margin(Margin::symmetric(15, 18)),
+            )
             .show(ctx, |ui| {
+                ui.visuals_mut().disabled_alpha = 0.74;
                 let height = (ui.available_height() - 32. - ui.spacing().item_spacing.y).max(0.);
                 ui.allocate_ui(vec2(ui.available_width(), height), |ui| {
                     egui::ScrollArea::vertical()
@@ -235,11 +300,11 @@ impl View {
                 #[cfg(any(target_os = "macos", windows))]
                 self.updater.footer(ui);
                 #[cfg(not(any(target_os = "macos", windows)))]
-                ui.label(text(VERSION_LABEL, 13., MUTED));
+                version_label(ui);
             });
 
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG).inner_margin(26))
+            .frame(Frame::new().fill(BG).inner_margin(24))
             .show(ctx, |ui| {
                 egui::ScrollArea::vertical()
                     .auto_shrink([false, false])
@@ -266,105 +331,33 @@ impl View {
         action
     }
 
-    fn controls(&mut self, ui: &mut Ui, state: &Snapshot) -> Option<Command> {
-        let mut action = None;
-        ui.horizontal(|ui| {
-            self.brand(ui, 36.);
-            ui.label(text("Drops", 26., WHITE).strong());
-        });
-        ui.add_space(18.);
-        ui.label(text("Категория Twitch", 15., WHITE).strong());
-        let editing = !state.busy && !state.running && !state.claiming;
-        let submit = self.category.show(ui, editing, &mut self.thumbnails);
-        if self.category.save_failed {
-            ui.label(text("Не удалось сохранить категорию", 13., CORAL));
-        } else {
-            ui.label(text("Название игры или ссылка", 13., MUTED));
-        }
-        ui.add_space(6.);
-        ui.add_enabled_ui(editing, |ui| {
-            ui.checkbox(&mut self.claim, text("Автосбор наград", 15., WHITE))
-                .on_hover_text("Забирать доступные награды выбранной категории.");
-        });
-        #[cfg(target_os = "macos")]
-        {
-            use crate::power::Status;
-            ui.checkbox(&mut self.keep_awake, text("Не давать Mac уснуть", 15., WHITE))
-                .on_hover_text("Действует во время фарма и ожидания следующего дня. Экран может гаснуть, крышку оставьте открытой.");
-            let (label, color) = match state.sleep {
-                _ if self.sleep_save_failed => ("Настройку не удалось сохранить", CORAL),
-                Status::Active if self.keep_awake => ("От сети · автосон отключён", GREEN),
-                Status::Battery => ("Без питания · сон разрешён", MUTED),
-                Status::Error => ("Не удалось отключить сон", CORAL),
-                _ => ("Только при питании от сети", MUTED),
-            };
-            ui.label(text(label, 13., color));
-        }
-        ui.add_space(8.);
-        let width = ui.available_width();
-        ui.vertical_centered(|ui| {
-            if state.running {
-                let stop = Button::new(text("Остановить", 15., CORAL).strong())
-                    .fill(Color32::from_rgb(64, 35, 49))
-                    .min_size(vec2(width, 42.));
-                if ui.add(stop).clicked() {
-                    action = Some(Command::Stop);
-                }
-            } else {
-                let enabled =
-                    editing && state.account.is_some() && !self.category.text.trim().is_empty();
-                if ui
-                    .add_enabled(enabled, primary("Начать фарм", width))
-                    .clicked()
-                    || enabled && submit
-                {
-                    action = Some(Command::Start {
-                        category: self.category.confirm(),
-                        claim: self.claim,
-                    });
-                }
-            }
-        });
-        ui.add_space(12.);
-        ui.separator();
-        ui.add_space(6.);
-        ui.label(text("Аккаунт Twitch", 14., MUTED));
-        if let Some(user) = &state.account {
-            ui.horizontal(|ui| {
-                dot(ui, GREEN);
-                ui.add(Label::new(text(user, 16., WHITE).strong()).truncate());
-            });
-            ui.hyperlink_to("Инвентарь Twitch", "https://www.twitch.tv/drops/inventory")
-                .on_hover_text("Открыть в браузере по умолчанию");
-            if ui
-                .add_enabled(editing, Button::new("Выйти из аккаунта"))
-                .clicked()
-            {
-                action = Some(Command::Logout);
-            }
-        } else {
-            ui.label(text(
-                if state.busy {
-                    "Подключение…"
-                } else {
-                    "Не подключён"
-                },
-                15.,
-                WHITE,
-            ));
-        }
-        action
-    }
-
     fn login(&mut self, ui: &mut Ui, state: &Snapshot) -> Option<Command> {
         let mut action = None;
-        let height = if state.busy { 370. } else { 250. };
+        let height = if state.busy { 410. } else { 290. };
         ui.add_space(((ui.available_height() - height) * 0.5).max(0.));
         ui.vertical_centered(|ui| {
-            self.brand(ui, 62.);
+            let center = ui.available_rect_before_wrap().center_top() + vec2(0., 48.);
+            let painter = ui.painter();
+            for i in 0..18 {
+                let radius = 40. + i as f32 * 2.5;
+                painter.circle_filled(center, radius, VIOLET.gamma_multiply(0.012));
+            }
+            for (x, y, r) in [
+                (-58., -13., 5.),
+                (-49., 27., 2.),
+                (50., -30., 3.),
+                (62., 9., 5.),
+            ] {
+                let c = center + vec2(x, y);
+                for d in [vec2(r, 0.), vec2(0., r)] {
+                    painter.line_segment([c - d, c + d], Stroke::new(1.5_f32, LILAC));
+                }
+            }
+            ui.add_space(14.);
+            self.brand(ui, 68.);
             ui.add_space(10.);
             if let Some(code) = &state.device_code {
-                ui.label(text("Вход по коду Twitch TV", 26., WHITE).strong());
+                ui.label(title("Вход по коду Twitch TV", 26., WHITE));
                 ui.label(text(
                     "Введите этот код на twitch.tv/activate с любого устройства.",
                     15.,
@@ -377,8 +370,9 @@ impl View {
                 ));
                 ui.add_space(10.);
                 Frame::new()
-                    .fill(PANEL)
-                    .corner_radius(10)
+                    .fill(PANEL.lerp_to_gamma(VIOLET, 0.12))
+                    .stroke(Stroke::new(1.0_f32, BORDER.lerp_to_gamma(VIOLET, 0.35)))
+                    .corner_radius(14)
                     .inner_margin(Margin::symmetric(22, 12))
                     .show(ui, |ui| {
                         ui.label(text(code, 30., LILAC).monospace().extra_letter_spacing(3.));
@@ -403,9 +397,9 @@ impl View {
                         .open_url(egui::OpenUrl::new_tab("https://www.twitch.tv/activate"));
                 }
             } else if !state.busy {
-                ui.label(text("Подключите Twitch", 27., WHITE).strong());
+                ui.label(title("Подключите Twitch", 27., WHITE));
                 ui.label(text(
-                    "Войдите по коду Twitch TV, чтобы отслеживать прогресс Drops.",
+                    "Войдите по коду, чтобы следить за прогрессом наград.",
                     15.,
                     MUTED,
                 ));
@@ -481,77 +475,7 @@ fn check_times(state: &Snapshot, now: SystemTime) -> (String, Option<String>) {
 }
 
 fn dashboard(ui: &mut Ui, state: &Snapshot, thumbnails: &mut Thumbnails) -> Option<Command> {
-    let live = state.running && state.channel.is_some();
-    let (badge, color) = if state.error.is_some() {
-        ("Ошибка", CORAL)
-    } else if live {
-        ("Активно", GREEN)
-    } else if state.running || state.busy {
-        ("Ожидание", LILAC)
-    } else {
-        ("Остановлено", MUTED)
-    };
-
-    ui.horizontal(|ui| {
-        ui.label(text("Сессия", 26., WHITE).strong());
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-            ui.label(text(badge, 14., color));
-            dot(ui, color);
-        });
-    });
-    ui.add_space(8.);
-    card().show(ui, |ui| {
-        ui.set_min_width(ui.available_width());
-        if let Some(channel) = &state.channel {
-            ui.label(text(
-                if live {
-                    "Канал"
-                } else {
-                    "Последний канал"
-                },
-                13.,
-                MUTED,
-            ));
-            ui.add(Label::new(text(channel, 23., WHITE).strong()).truncate());
-        } else {
-            ui.label(text("Канал не выбран", 20., WHITE).strong());
-        }
-        if !state.category.is_empty() || live {
-            ui.horizontal_wrapped(|ui| {
-                if !state.category.is_empty() {
-                    ui.label(text(&state.category, 16., LILAC));
-                }
-                if live {
-                    ui.label(text(format!("Зрителей — {}", state.viewers), 14., MUTED));
-                }
-            });
-        }
-        ui.label(text(&state.status, 14., MUTED));
-        ui.add_space(6.);
-        ui.separator();
-        ui.add_space(6.);
-        let (last, next) = check_times(state, SystemTime::now());
-        let traffic_column = if next.is_some() { 2 } else { 1 };
-        ui.columns(traffic_column + 1, |columns| {
-            columns[0].label(text("Последняя проверка", 13., MUTED));
-            columns[0].label(text(last, 15., WHITE));
-            if let Some(next) = next {
-                columns[1].label(text("Следующая проверка", 13., MUTED));
-                columns[1].label(text(next, 15., LILAC));
-            }
-            columns[traffic_column].label(text("Получено данных", 13., MUTED));
-            columns[traffic_column]
-                .label(text(
-                    traffic(state.bytes.saturating_add(thumbnails.bytes)),
-                    15.,
-                    WHITE,
-                ))
-                .on_hover_text(format!(
-                    "Из них на картинки наград — {}. Без заголовков и служебного трафика.",
-                    traffic(thumbnails.bytes)
-                ));
-        });
-    });
+    session::show(ui, state, thumbnails.bytes);
     ui.add_space(16.);
     rewards::show(ui, state, thumbnails)
 }
@@ -561,6 +485,63 @@ mod tests {
     use super::*;
     use crate::campaign::{Day, Period, Window};
     use crate::engine::Reward;
+
+    #[test]
+    fn sidebar_controls_work_at_minimum_window_size() {
+        use egui::{Event, PointerButton, Pos2, RawInput, Rect, Shape};
+        let ctx = Context::default();
+        configure(&ctx);
+        let mut view = View::new(&ctx, &eframe::icon_data::from_png_bytes(ICON_PNG).unwrap());
+        view.category.text = "Escape from Tarkov".into();
+        let mut state = Snapshot {
+            account: Some("a_long_twitch_username".into()),
+            ..Default::default()
+        };
+        let mut frame = |state: &Snapshot, events| {
+            let mut action = None;
+            let out = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(780., 600.))),
+                    events,
+                    ..Default::default()
+                },
+                |ctx| action = view.show(ctx, state),
+            );
+            (out, action)
+        };
+        let mut click = |state: &Snapshot, label: &str| {
+            let (out, _) = frame(state, vec![]);
+            let pos = out
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.text() == label => {
+                        Some(t.visual_bounding_rect().center())
+                    }
+                    _ => None,
+                })
+                .expect("missing control");
+            let button = |pressed| Event::PointerButton {
+                pos,
+                pressed,
+                button: PointerButton::Primary,
+                modifiers: Default::default(),
+            };
+            frame(
+                state,
+                vec![Event::PointerMoved(pos), button(true), button(false)],
+            )
+            .1
+        };
+        assert!(click(&state, "Автосбор наград").is_none());
+        assert!(
+            matches!(click(&state, "Начать фарм"), Some(Command::Start { category, claim: true }) if category == "Escape from Tarkov")
+        );
+        state.running = true;
+        assert!(click(&state, "Автосбор наград").is_none());
+        assert!(matches!(click(&state, "Остановить"), Some(Command::Stop)));
+        assert!(view.claim);
+    }
 
     #[test]
     fn progress_check_timers_follow_the_worker_schedule() {

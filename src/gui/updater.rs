@@ -11,7 +11,7 @@ use eframe::egui::{
     Response, Sense, Shadow, Stroke, Ui, Vec2, ViewportCommand, WidgetInfo, WidgetType, vec2,
 };
 
-use super::{BORDER, CORAL, GREEN, LILAC, MUTED, PANEL, VERSION_LABEL, VIOLET, WHITE, text};
+use super::{BORDER, CORAL, GREEN, LILAC, MUTED, PANEL, VIOLET, WHITE, text, version_label};
 use crate::{
     install,
     updates::{self, Release},
@@ -160,7 +160,7 @@ impl Updater {
                 vec2(ui.available_width(), 32.),
                 Layout::left_to_right(Align::Center),
                 |ui| {
-                    ui.label(text(VERSION_LABEL, 13., MUTED));
+                    version_label(ui);
                     update_button(ui, &label, busy, fraction, available).on_hover_text(hint)
                 },
             )
@@ -200,7 +200,7 @@ impl Updater {
                     ctx.request_repaint();
                 };
                 let result = if let Some(release) = release {
-                    prepare_update(&release, &emit)
+                    prepare_update(&release, emit)
                 } else {
                     updates::check().map(|r| r.map_or(State::Current, State::Available))
                 };

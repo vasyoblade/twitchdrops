@@ -13,7 +13,7 @@ use eframe::egui::{
     vec2,
 };
 
-use super::{BORDER, LILAC, MUTED, PANEL, Thumbnails, VIOLET, WHITE, text};
+use super::{BORDER, Icon, LILAC, MUTED, PANEL, Thumbnails, VIOLET, WHITE, text};
 use crate::search::{Game, Search};
 use crate::{api, twitch};
 
@@ -218,9 +218,18 @@ impl CategoryField {
             TextEdit::singleline(&mut self.text)
                 .id(id)
                 .desired_width(f32::INFINITY)
-                .hint_text("Например, Dota 2")
+                .hint_text(text("Игра или ссылка", 14., MUTED))
                 .char_limit(200)
-                .margin(Margin::symmetric(11, 10)),
+                .margin(Margin {
+                    left: 39,
+                    ..Margin::symmetric(16, 12)
+                }),
+        );
+        Icon::Search.paint(
+            ui.painter(),
+            input.rect.left_center() + vec2(20., 0.),
+            18.,
+            if input.has_focus() { LILAC } else { MUTED },
         );
         if input.changed() {
             self.selected = None;
@@ -241,7 +250,7 @@ impl CategoryField {
             .frame(
                 Frame::popup(ui.style())
                     .inner_margin(5)
-                    .corner_radius(8)
+                    .corner_radius(17)
                     .fill(PANEL)
                     .stroke(Stroke::new(1.0_f32, BORDER)),
             )
@@ -310,7 +319,7 @@ fn suggestion(ui: &mut Ui, title: &str, cover: Option<&TextureHandle>, selected:
         } else {
             BORDER
         };
-        ui.painter().rect_filled(rect, 6, fill);
+        ui.painter().rect_filled(rect, 11, fill);
     }
     let art = Rect::from_min_size(rect.min + vec2(6., 4.), vec2(27., 36.));
     if let Some(texture) = cover {

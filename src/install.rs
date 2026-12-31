@@ -458,10 +458,14 @@ mod tests {
     }
 
     fn fake_installation(test: impl FnOnce(&Path, [PathBuf; 2]) -> Result<()>) -> Result<()> {
+        // Parallel tests can see the same timestamp on macOS.
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
         let root = env::temp_dir().canonicalize()?.join(format!(
-            "drops-install-{}-{}",
+            "drops-install-{}-{}-{}",
             std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+            chrono::Utc::now().timestamp_nanos_opt().unwrap(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         fs::DirBuilder::new().mode(0o700).create(&root)?;
         let exe = root
