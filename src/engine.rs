@@ -1,0 +1,1076 @@
+use std::time::SystemTime;
+
+#[derive(Clone, Default, Debug, PartialEq, Eq)]
+pub struct Reward {
+    pub drop_id: String,
+    pub name: String,
+    pub campaign: String,
+    pub window: campaign::Window,
+    pub image_urls: Vec<String>,
+    pub current: u64,
+    pub required: u64,
+    pub claimed: bool,
+    pub claim_id: Option<String>,
+    pub needs_instance: bool,
+}
+
+impl Reward {
+    pub fn ready(&self) -> bool {
+        !self.claimed && self.claim_id.is_some()
+    }
+
+    // A new CDN address is not evidence that Twitch credited another minute.
+    fn progress(&self) -> (&campaign::Window, &str, u64, u64, bool, bool) {
+        (
+            &self.window,
+            &self.drop_id,
+            self.current,
+            self.required,
+            self.claimed,
+            self.ready(),
+        )
+    }
+}
+
+#[derive(Clone, Default, Debug)]
+pub struct Snapshot {
+    pub account: Option<String>,
+    pub device_code: Option<String>,
+    pub busy: bool,
+    pub running: bool,
+    #[cfg(target_os = "macos")]
+    pub sleep: crate::power::Status,
+    pub category: String,
+    pub channel: Option<String>,
+    pub viewers: u64,
+    pub status: String,
+    pub error: Option<String>,
+    pub updated: Option<SystemTime>,
+    pub next_check: Option<SystemTime>,
+    pub bytes: u64,
+    pub rewards: Vec<Reward>,
+    // Past rewards can be claimed manually, but never drive channel selection.
+    pub other_days: Arc<[campaign::Day]>,
+    pub loading_day: Option<String>,
+    pub limited_catalogue: bool,
+    pub claiming: bool,
+    pub claim_error: Option<String>,
+}
+
+impl Snapshot {
+    fn until_check(&self) -> Duration {
+        self.next_check
+            .and_then(|at| at.duration_since(SystemTime::now()).ok())
+            .unwrap_or_default()
+    }
+
+    fn next_start(&self, now: SystemTime) -> Option<chrono::DateTime<chrono::Utc>> {
+        self.other_days
+            .iter()
+            .filter(|day| day.period == Period::Upcoming)
+            .filter_map(|day| day.window.start)
+            .filter(|start| SystemTime::from(*start) > now)
+            .min()
+    }
+
+    fn complete(&self) -> bool {
+        !self.rewards.is_empty() && self.rewards.iter().all(|r| r.claimed)
+    }
+
+    fn claim_selected(
+        &mut self,
+        ids: &[String],
+        cancel: &AtomicBool,
+        claim: impl FnMut(&str) -> Result<()>,
+    ) -> Result<()> {
+        let past = Arc::make_mut(&mut self.other_days)
+            .iter_mut()
+            .filter(|day| day.period == Period::Past)
+            .flat_map(|day| &mut day.rewards);
+        claim_rewards(self.rewards.iter_mut().chain(past), ids, cancel, claim)
+    }
+
+    // Twitch may return a stale inventory or cached past day immediately after
+    // a successful claim. Only carry acknowledgements across identical instances.
+    fn refresh_rewards(&mut self, mut rewards: Vec<Reward>, mut days: Vec<campaign::Day>) -> bool {
+        let confirmed: Vec<_> = self
+            .rewards
+            .iter()
+            .chain(self.other_days.iter().flat_map(|day| &day.rewards))
+            .filter(|r| r.claimed && r.claim_id.is_some())
+            .collect();
+        let mut available = false;
+        for reward in rewards.iter_mut().chain(
+            days.iter_mut()
+                .filter(|day| day.period == Period::Past)
+                .flat_map(|day| &mut day.rewards),
+        ) {
+            if let Some(old) = confirmed.iter().find(|old| {
+                old.claim_id == reward.claim_id
+                    || (reward.needs_instance
+                        && !reward.drop_id.is_empty()
+                        && old.drop_id == reward.drop_id
+                        && old.window == reward.window)
+            }) {
+                reward.claimed = true;
+                reward.claim_id.clone_from(&old.claim_id);
+                reward.needs_instance = false;
+            }
+            available |= reward.ready();
+        }
+        let changed = self
+            .rewards
+            .iter()
+            .map(Reward::progress)
+            .ne(rewards.iter().map(Reward::progress));
+        self.rewards = rewards;
+        self.other_days = days.into();
+        if !available {
+            self.claim_error = None;
+        }
+        changed
+    }
+}
+
+pub enum Command {
+    Login,
+    Logout,
+    Start { category: String, claim: bool },
+    Preview(String),
+    Claim(Vec<String>),
+    Stop,
+}
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fs::File,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+    },
+    time::{Duration, Instant},
+};
+
+use crate::{
+    api::{Api, Challenge},
+    campaign::{self, Campaign, Period},
+    playlist::Playlist,
+    twitch::{self, Channel},
+};
+use anyhow::{Result, ensure};
+
+#[derive(Default)]
+struct Session {
+    snapshot: Snapshot,
+    #[cfg(target_os = "macos")]
+    keep_awake: bool,
+    #[cfg(target_os = "macos")]
+    power: crate::power::Power,
+}
+
+type Shared = Arc<Mutex<Session>>;
+
+pub struct Engine {
+    state: Shared,
+    tx: Sender<Command>,
+    cancel: Arc<AtomicBool>,
+    claiming: Arc<AtomicBool>,
+}
+
+impl Engine {
+    pub fn new(api: Api, lock: File) -> Result<Self> {
+        let state = Arc::new(Mutex::new(Session {
+            snapshot: Snapshot {
+                busy: true,
+                status: "Проверяю сессию Twitch…".into(),
+                ..Default::default()
+            },
+            ..Default::default()
+        }));
+        let (tx, rx) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let claiming = Arc::new(AtomicBool::new(false));
+        let claim_pending = claiming.clone();
+        let worker_state = state.clone();
+        let interrupted = cancel.clone();
+        std::thread::Builder::new()
+            .name("drops-network".into())
+            .spawn(move || {
+                let _guard = lock;
+                worker(api, rx, worker_state, &interrupted, &claim_pending);
+            })?;
+        Ok(Self {
+            state,
+            tx,
+            cancel,
+            claiming,
+        })
+    }
+
+    pub fn snapshot(&self) -> Snapshot {
+        let pending = self.claiming.load(Ordering::Acquire);
+        let session = self.state.lock().unwrap();
+        let mut state = session.snapshot.clone();
+        #[cfg(target_os = "macos")]
+        {
+            state.sleep = session.power.status();
+        }
+        state.claiming = pending;
+        state
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn keep_awake(&self, enabled: bool) {
+        let mut session = self.state.lock().unwrap();
+        session.keep_awake = enabled;
+        let running = session.snapshot.running && !self.cancel.load(Ordering::Acquire);
+        session.power.set_enabled(enabled && running);
+    }
+
+    pub fn send(&self, command: Command) {
+        if matches!(command, Command::Claim(_)) && self.claiming.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        if matches!(command, Command::Stop | Command::Logout) {
+            self.cancel.store(true, Ordering::Release);
+            #[cfg(target_os = "macos")]
+            self.keep_awake(false);
+        }
+        if self.tx.send(command).is_err() {
+            self.claiming.store(false, Ordering::Release);
+            let mut session = self.state.lock().unwrap();
+            #[cfg(target_os = "macos")]
+            session.power.set_enabled(false);
+            let s = &mut session.snapshot;
+            s.running = false;
+            s.next_check = None;
+            s.busy = false;
+            s.error = Some("Процесс подключения завершился. Перезапустите Drops.".into());
+        }
+    }
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        #[cfg(target_os = "macos")]
+        self.keep_awake(false);
+    }
+}
+
+enum Mode {
+    Idle,
+    Login(Challenge, Instant),
+    Watch(Box<Job>),
+}
+
+fn publish(state: &mut Snapshot, shared: &Shared, api: &Api) {
+    state.account = api.account.clone();
+    state.bytes = api.bytes;
+    let mut session = shared.lock().unwrap();
+    #[cfg(target_os = "macos")]
+    {
+        // The worker publishes session transitions even while the window is minimized.
+        let enabled = state.running && session.keep_awake;
+        session.power.set_enabled(enabled);
+    }
+    session.snapshot = state.clone();
+}
+
+fn worker(
+    mut api: Api,
+    rx: Receiver<Command>,
+    shared: Shared,
+    cancel: &AtomicBool,
+    claiming: &AtomicBool,
+) {
+    let mut state = Snapshot::default();
+    let mut mode = Mode::Idle;
+    let mut wait = Duration::ZERO;
+    state.error = api.restore().err().map(|e| format!("{e:#}"));
+    state.status = if api.account.is_some() {
+        "Выберите категорию и начните фарм."
+    } else {
+        "Войдите в Twitch."
+    }
+    .into();
+    publish(&mut state, &shared, &api);
+    loop {
+        let waiting_since = Instant::now();
+        let command = match mode {
+            Mode::Idle => match rx.recv() {
+                Ok(cmd) => Some(cmd),
+                Err(_) => break,
+            },
+            _ => match rx.recv_timeout(wait) {
+                Ok(cmd) => Some(cmd),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(_) => break,
+            },
+        };
+        if let Some(cmd) = command {
+            // Inventory actions leave the current session and channel in place.
+            if !matches!(cmd, Command::Claim(_) | Command::Preview(_)) {
+                cancel.store(false, Ordering::Release);
+                mode = Mode::Idle;
+                state.busy = false;
+                state.running = false;
+                state.next_check = None;
+                state.error = None;
+                state.device_code = None;
+                state.channel = None;
+                state.viewers = 0;
+            }
+            match cmd {
+                Command::Preview(id) => {
+                    wait = wait.saturating_sub(waiting_since.elapsed());
+                    if api.account.is_none()
+                        || cancel.load(Ordering::Acquire)
+                        || !state.other_days.iter().any(|d| {
+                            d.window.campaign_id == id && d.period.needs_preview(&d.rewards)
+                        })
+                    {
+                        continue;
+                    }
+                    let started = Instant::now();
+                    state.loading_day = Some(id.clone());
+                    publish(&mut state, &shared, &api);
+                    if let Ok(detail) = api.campaign_details(&id)
+                        && detail["timeBasedDrops"].is_array()
+                    {
+                        for day in Arc::make_mut(&mut state.other_days)
+                            .iter_mut()
+                            .filter(|day| day.window.campaign_id == id)
+                        {
+                            day.fill_preview(&detail);
+                        }
+                        if let Mode::Watch(job) = &mut mode
+                            && let Some(summary) = job.details.iter_mut().find(|s| {
+                                s["id"] == id
+                                    && matches!(
+                                        s["status"].as_str(),
+                                        Some("UPCOMING" | "EXPIRED" | "ENDED")
+                                    )
+                            })
+                        {
+                            summary["timeBasedDrops"] = detail["timeBasedDrops"].clone();
+                        }
+                    }
+                    state.loading_day = None;
+                    wait = wait.saturating_sub(started.elapsed());
+                }
+                Command::Claim(ids) => {
+                    if api.account.is_some() && !cancel.load(Ordering::Acquire) {
+                        let result = api
+                            .validate()
+                            .and_then(|()| state.claim_selected(&ids, cancel, |id| api.claim(id)));
+                        state.claim_error = result.err().map(|err| format!("{err:#}"));
+                        if api.account.is_none() {
+                            mode = Mode::Idle;
+                            state = Snapshot {
+                                error: state.claim_error.take(),
+                                ..Default::default()
+                            };
+                        } else if let Mode::Watch(job) = &mut mode {
+                            job.next_discovery = SystemTime::now();
+                            state.next_check = Some(job.next_discovery);
+                            wait = Duration::ZERO;
+                        }
+                    }
+                    publish(&mut state, &shared, &api);
+                    claiming.store(false, Ordering::Release);
+                    continue;
+                }
+                Command::Stop => state.status = "Остановлено".into(),
+                Command::Logout => {
+                    state = Snapshot::default();
+                    state.error = api
+                        .logout()
+                        .err()
+                        .map(|e| format!("Ошибка выхода из профиля. {e}"));
+                    state.status = "Выполнен выход".into();
+                }
+                Command::Login => {
+                    state = Snapshot {
+                        busy: true,
+                        status: "Запрашиваю код Twitch…".into(),
+                        ..Default::default()
+                    };
+                    publish(&mut state, &shared, &api);
+                    match api.device() {
+                        Ok(code) => {
+                            wait = Duration::from_secs(code.interval.clamp(1, 60));
+                            let expires =
+                                Instant::now() + Duration::from_secs(code.expires_in.min(3600));
+                            state.status = "Жду подтверждения на Twitch…".into();
+                            state.device_code = Some(code.user_code.clone());
+                            mode = Mode::Login(code, expires);
+                        }
+                        Err(err) => {
+                            state.error = Some(format!("{err:#}"));
+                            state.busy = false;
+                        }
+                    }
+                }
+                Command::Start { category, claim } => {
+                    if api.account.is_none() {
+                        state.error = Some("Сначала войдите в Twitch".into());
+                    } else {
+                        match twitch::category(&category) {
+                            Err(err) => state.error = Some(err.to_string()),
+                            Ok(slug) => {
+                                api.bytes = 0;
+                                state = Snapshot {
+                                    category,
+                                    running: true,
+                                    next_check: Some(SystemTime::now()),
+                                    status: "Ищу кампании и проверяю инвентарь…".into(),
+                                    ..Default::default()
+                                };
+                                mode = Mode::Watch(Box::new(Job::new(slug, claim)));
+                                wait = Duration::ZERO;
+                            }
+                        }
+                    }
+                }
+            }
+        } else {
+            match &mut mode {
+                Mode::Login(code, expires) => {
+                    let result = if Instant::now() >= *expires {
+                        Err(anyhow::anyhow!("Код истёк. Запросите новый код."))
+                    } else {
+                        api.confirm(code)
+                    };
+                    match result {
+                        Ok(false) => wait = Duration::from_secs(code.interval.clamp(1, 60)),
+                        result => {
+                            state.busy = false;
+                            state.device_code = None;
+                            state.error = result.err().map(|e| format!("{e:#}"));
+                            state.status = if state.error.is_none() {
+                                "Вход выполнен. Выберите категорию."
+                            } else {
+                                "Не удалось войти"
+                            }
+                            .into();
+                            mode = Mode::Idle;
+                        }
+                    }
+                }
+                Mode::Watch(job) => {
+                    let start = Instant::now();
+                    state.error = None;
+                    match job.tick(&mut api, &mut state, &shared, cancel) {
+                        Ok(poll) => {
+                            // Inventory checks have their own deadline independent
+                            // of the playlist cadence and time spent on requests.
+                            wait = state.until_check();
+                            if let Some(delay) = poll {
+                                wait = wait.min(
+                                    delay
+                                        .saturating_sub(start.elapsed())
+                                        .max(Duration::from_secs(1)),
+                                );
+                            }
+                        }
+                        Err(err) => {
+                            state.error = Some(format!("{err:#}"));
+                            job.disconnect(&mut state);
+                            state.status = "Повтор подключения через 30 секунд".into();
+                            wait = Duration::from_secs(30);
+                            if api.account.is_none() {
+                                state.running = false;
+                                state.next_check = None;
+                            } else {
+                                state.next_check =
+                                    Some(SystemTime::now() + wait.max(state.until_check()));
+                            }
+                        }
+                    }
+                    if !state.running {
+                        mode = Mode::Idle;
+                    }
+                }
+                Mode::Idle => {}
+            }
+        }
+        publish(&mut state, &shared, &api);
+    }
+}
+
+const POLL: Duration = Duration::from_secs(20);
+const SYNC: Duration = Duration::from_secs(85);
+const DISCOVERY: Duration = Duration::from_secs(5 * 60);
+const RECHECK: Duration = Duration::from_secs(10);
+const STALL: Duration = Duration::from_secs(10 * 60);
+
+// Only send IDs still present in the worker's current selection. A click can
+// arrive after a refresh or an automatic claim of the same reward.
+fn claim_rewards<'a>(
+    rewards: impl IntoIterator<Item = &'a mut Reward>,
+    ids: &[String],
+    cancel: &AtomicBool,
+    mut claim: impl FnMut(&str) -> Result<()>,
+) -> Result<()> {
+    let mut rewards: Vec<_> = rewards.into_iter().filter(|r| r.ready()).collect();
+    let mut seen = HashSet::new();
+    let mut failed = 0;
+    let mut last_error = None;
+    for id in ids {
+        if !seen.insert(id)
+            || !rewards
+                .iter()
+                .any(|r| r.ready() && r.claim_id.as_ref() == Some(id))
+        {
+            continue;
+        }
+        if cancel.load(Ordering::Acquire) {
+            break;
+        }
+        match claim(id) {
+            Ok(()) => {
+                for reward in rewards
+                    .iter_mut()
+                    .filter(|r| r.claim_id.as_ref() == Some(id))
+                {
+                    reward.claimed = true;
+                }
+            }
+            Err(err) => {
+                failed += 1;
+                last_error = Some(err);
+            }
+        }
+    }
+    if let Some(err) = last_error {
+        return Err(err.context(format!("Ошибок при получении наград — {failed}")));
+    }
+    Ok(())
+}
+
+fn supplemental_campaigns(
+    dashboard: Result<Option<Vec<serde_json::Value>>>,
+    has_inventory: bool,
+    from_channels: impl FnOnce() -> Result<Vec<serde_json::Value>>,
+) -> Result<Vec<serde_json::Value>> {
+    match dashboard {
+        Ok(Some(details)) => Ok(details),
+        // Keep the user's confirmed minutes and claim states even if the independent
+        // dashboard request is unavailable. Only probe channels for a missing game.
+        Ok(None) | Err(_) if has_inventory => Ok(Vec::new()),
+        Ok(None) => from_channels(),
+        Err(error) => Err(error),
+    }
+}
+
+struct Job {
+    slug: String,
+    claim: bool,
+    campaigns: Vec<Campaign>,
+    next_discovery: SystemTime,
+    details: Vec<serde_json::Value>,
+    limited_catalogue: bool,
+    stream: Option<Playlist>,
+    candidates: VecDeque<Channel>,
+    cooldown: HashMap<String, Instant>,
+    last_change: Instant,
+    allowed_offset: usize,
+}
+
+impl Job {
+    fn new(slug: String, claim: bool) -> Self {
+        Self {
+            slug,
+            claim,
+            campaigns: Vec::new(),
+            next_discovery: SystemTime::now(),
+            details: Vec::new(),
+            limited_catalogue: false,
+            stream: None,
+            candidates: VecDeque::new(),
+            cooldown: HashMap::new(),
+            last_change: Instant::now(),
+            allowed_offset: 0,
+        }
+    }
+
+    fn disconnect(&mut self, state: &mut Snapshot) {
+        if let Some(channel) = state.channel.take() {
+            self.cooldown
+                .insert(channel, Instant::now() + Duration::from_secs(180));
+        }
+        state.viewers = 0;
+        self.stream = None;
+    }
+
+    fn schedule(&mut self, state: &mut Snapshot, now: SystemTime) {
+        // Refresh both queries at a window boundary. The catalogue may still
+        // label tomorrow's campaign UPCOMING until its next network refresh.
+        let next_start = state.next_start(now);
+        if let Some(start) = next_start {
+            self.next_discovery = self.next_discovery.min(start.into());
+        }
+        // A status change can lag the advertised start by a few seconds.
+        if state.other_days.iter().any(|day| {
+            day.period == Period::Upcoming
+                && day.window.start.is_some_and(|start| {
+                    now.duration_since(start.into())
+                        .is_ok_and(|age| age < DISCOVERY)
+                })
+        }) {
+            self.next_discovery = self.next_discovery.min(now + RECHECK);
+        }
+        if let Some(end) = state.rewards.iter().filter_map(|r| r.window.end).min() {
+            // Twitch sometimes ends a window at hh:59:59.
+            self.next_discovery = self
+                .next_discovery
+                .min(SystemTime::from(end) + Duration::from_secs(1));
+        }
+        let interval = if state.complete() || (state.rewards.is_empty() && next_start.is_some()) {
+            DISCOVERY
+        } else {
+            SYNC
+        };
+        state.next_check = Some(self.next_discovery.min(now + interval));
+    }
+
+    fn wait_for_rewards(&mut self, state: &mut Snapshot) {
+        // A completed day isn't a failing channel. Allow the next day to
+        // pick the same streamer again, with freshly checked eligibility.
+        state.channel = None;
+        state.viewers = 0;
+        self.stream = None;
+        self.candidates.clear();
+        self.cooldown.clear();
+        self.allowed_offset = 0;
+
+        let next_start = state.next_start(SystemTime::now());
+        if state.complete() || (state.rewards.is_empty() && next_start.is_some()) {
+            let prefix = if state.complete() {
+                "Все награды за этот период получены."
+            } else {
+                "Сейчас нет активных наград."
+            };
+            state.status = match next_start {
+                Some(start) => format!(
+                    "{prefix} Продолжу {}.",
+                    start.with_timezone(&chrono::Local).format("%d.%m в %H:%M"),
+                ),
+                _ => format!("{prefix} Жду следующего периода Twitch."),
+            };
+        } else if state.rewards.iter().any(Reward::ready) {
+            state.status = if self.claim {
+                "Остались готовые награды. Продолжу автосбор при следующей проверке."
+            } else {
+                "Есть награды, которые можно забрать."
+            }
+            .into();
+        } else if state.rewards.is_empty() && !state.other_days.is_empty() {
+            state.status = "Сейчас нет активных наград. Проверяю расписание Twitch.".into();
+        } else if state.rewards.is_empty() && self.limited_catalogue {
+            state.status = "Общий каталог недоступен. Пока нет наград в инвентаре и на проверенных каналах. Продолжаю поиск.".into();
+        } else if state.rewards.is_empty() {
+            state.status = "Пока нет активных Drops за время просмотра. Продолжаю поиск.".into();
+        } else {
+            state.status = "Проверьте привязку аккаунта и условия кампании".into();
+        }
+    }
+
+    fn update_inventory(
+        &mut self,
+        state: &mut Snapshot,
+        catalogue: campaign::Catalogue,
+        now: SystemTime,
+    ) {
+        let mut inventory = catalogue.current;
+        state.limited_catalogue = self.limited_catalogue;
+        inventory.sort_by(|a, b| a.id.cmp(&b.id));
+        if let Some(c) = inventory.first() {
+            state.category = c.game.clone();
+        }
+        let rewards = inventory
+            .iter()
+            .flat_map(|c| c.rewards.iter().cloned())
+            .collect();
+        if state.refresh_rewards(rewards, catalogue.others) {
+            self.last_change = Instant::now();
+        }
+        state.updated = Some(now);
+        self.campaigns = inventory;
+        self.schedule(state, now);
+    }
+
+    fn sync(&mut self, api: &mut Api, state: &mut Snapshot, cancel: &AtomicBool) -> Result<()> {
+        let data = api.inventory()?;
+        if SystemTime::now() >= self.next_discovery {
+            let discovery = api.discover(&self.slug, &self.details);
+            self.limited_catalogue = !matches!(&discovery, Ok(Some(_)));
+            // A completed entry without an end date must not suppress the
+            // channel fallback forever when the dashboard is unavailable.
+            let has_inventory = self.limited_catalogue
+                && campaign::catalogue(&data, &[], &self.slug, chrono::Utc::now())
+                    .current
+                    .iter()
+                    .flat_map(|c| &c.rewards)
+                    .any(|r| !r.claimed || r.window.end.is_some());
+            self.details = supplemental_campaigns(discovery, has_inventory, || {
+                ensure!(!cancel.load(Ordering::Acquire), "Остановлено");
+                api.channel_campaigns(&self.slug)
+            })?;
+            self.next_discovery = SystemTime::now() + DISCOVERY;
+        }
+        let now = SystemTime::now();
+        let catalogue = campaign::catalogue(&data, &self.details, &self.slug, now.into());
+        self.update_inventory(state, catalogue, now);
+        if self.claim
+            && let Some(id) = state
+                .rewards
+                .iter()
+                .find(|r| r.ready())
+                .and_then(|r| r.claim_id.clone())
+        {
+            ensure!(!cancel.load(Ordering::Acquire), "Остановлено");
+            claim_rewards(&mut state.rewards, &[id], cancel, |id| api.claim(id))?;
+            state.status = "Twitch подтвердил получение награды. Обновляю инвентарь…".into();
+            self.next_discovery = self.next_discovery.min(SystemTime::now() + RECHECK);
+            state.next_check = Some(self.next_discovery);
+        }
+        Ok(())
+    }
+
+    fn directory_slug(&self) -> &str {
+        self.campaigns
+            .iter()
+            .find(|c| c.active)
+            .map(|c| c.slug.as_str())
+            .unwrap_or(&self.slug)
+    }
+
+    fn accepts(&self, login: &str) -> bool {
+        self.campaigns.iter().any(|c| {
+            c.active && (c.channels.is_empty() || c.channels.iter().any(|name| name == login))
+        })
+    }
+
+    fn find(&mut self, api: &mut Api, state: &mut Snapshot, cancel: &AtomicBool) -> Result<bool> {
+        self.cooldown.retain(|_, t| *t > Instant::now());
+        if self.candidates.is_empty() {
+            let list = api.directory(self.directory_slug())?;
+            self.candidates = list
+                .into_iter()
+                .filter(|c| self.accepts(&c.login))
+                .collect();
+        }
+        // Some campaigns admit only selected streamers outside the first directory page.
+        if self.candidates.is_empty() {
+            let allowed: Vec<_> = self
+                .campaigns
+                .iter()
+                .filter(|c| c.active)
+                .flat_map(|c| &c.channels)
+                .collect();
+            for _ in 0..allowed.len().min(5) {
+                let name = allowed[self.allowed_offset % allowed.len()];
+                self.allowed_offset += 1;
+                if !self.cooldown.contains_key(name)
+                    && !cancel.load(Ordering::Acquire)
+                    && let Some(channel) = api.live(name, self.directory_slug())?
+                {
+                    self.candidates.push_back(channel);
+                }
+            }
+        }
+        for _ in 0..6 {
+            let Some(channel) = self.candidates.pop_front() else {
+                break;
+            };
+            if self.cooldown.contains_key(&channel.login)
+                || !self.accepts(&channel.login)
+                || api.user_id == channel.id
+            {
+                continue;
+            }
+            ensure!(!cancel.load(Ordering::Acquire), "Остановлено");
+            if !api.eligible(&channel, &self.campaigns)? {
+                continue;
+            }
+            state.channel = Some(channel.login.clone());
+            state.viewers = channel.viewers;
+            self.stream = Some(api.open(&channel.login)?);
+            self.last_change = Instant::now();
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    fn tick(
+        &mut self,
+        api: &mut Api,
+        state: &mut Snapshot,
+        shared: &Shared,
+        cancel: &AtomicBool,
+    ) -> Result<Option<Duration>> {
+        api.validate()?;
+        let sync = state.until_check().is_zero();
+        if sync {
+            self.sync(api, state, cancel)?;
+        }
+        ensure!(!cancel.load(Ordering::Acquire), "Остановлено");
+        if !self.campaigns.iter().any(|c| c.active) {
+            self.wait_for_rewards(state);
+            return Ok(None);
+        }
+        if sync && let Some(login) = state.channel.clone() {
+            publish(state, shared, api);
+            let current = api.live(&login, self.directory_slug())?;
+            let mut suitable = false;
+            if let Some(c) = current
+                && self.accepts(&login)
+                && self.last_change.elapsed() < STALL
+            {
+                suitable = api.eligible(&c, &self.campaigns)?;
+                state.viewers = c.viewers;
+            }
+            if !suitable {
+                self.disconnect(state);
+                self.candidates.clear();
+            }
+        }
+        if self.stream.is_none() {
+            state.status = "Ищу подходящий канал…".into();
+            publish(state, shared, api);
+            if !self.find(api, state, cancel)? {
+                state.status = "Нет подходящего эфира. Проверю ещё раз через минуту.".into();
+                return Ok(Some(Duration::from_secs(60)));
+            }
+        }
+        ensure!(!cancel.load(Ordering::Acquire), "Остановлено");
+        if let Some(playlist) = &mut self.stream {
+            playlist.poll(&api.http, &mut api.bytes)?;
+        }
+        state.status = if self.last_change.elapsed() > Duration::from_secs(300) {
+            "Прогресс не меняется. Если так продолжится, сменю канал."
+        } else {
+            "Плейлист обновляется. Прогресс поступает от Twitch."
+        }
+        .into();
+        Ok(Some(POLL))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn available(id: &str) -> Reward {
+        Reward {
+            name: "Common".into(),
+            current: 60,
+            required: 60,
+            claim_id: Some(id.into()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn completed_day_waits_for_twitch_start_then_selects_the_next_campaign() {
+        let now = SystemTime::now();
+        let start = now + Duration::from_secs(42);
+        let boundary = chrono::DateTime::<chrono::Utc>::from(start).to_rfc3339();
+        let events = [json!({
+            "id":"winter", "game":{"slug":"rust"}, "status":"ACTIVE",
+            "timeBasedDrops":[
+                {"id":"d1", "requiredMinutesWatched":60, "endAt":boundary,
+                 "self":{"isClaimed":true}},
+                {"id":"d2", "requiredMinutesWatched":60, "startAt":boundary}
+            ]
+        })];
+        let mut job = Job::new("rust".into(), true);
+        job.next_discovery = now + DISCOVERY;
+        let mut state = Snapshot {
+            running: true,
+            channel: Some("streamer".into()),
+            viewers: 42,
+            ..Default::default()
+        };
+        let at = |time: SystemTime| campaign::catalogue(&json!({}), &events, "rust", time.into());
+        job.update_inventory(&mut state, at(now), now);
+        assert!(!job.accepts("streamer"));
+        job.wait_for_rewards(&mut state);
+        assert!(state.complete() && state.running && job.claim);
+        assert!(state.channel.is_none() && state.viewers == 0 && job.cooldown.is_empty());
+        assert_eq!(state.next_check, Some(start));
+        assert_eq!(job.next_discovery, start);
+
+        job.next_discovery = start + DISCOVERY;
+        job.update_inventory(&mut state, at(start), start);
+        assert!(state.running && job.accepts("streamer"));
+        assert_eq!(state.rewards[0].drop_id, "d2");
+        assert_eq!(state.other_days[0].period, Period::Past);
+        assert_eq!(state.next_check, Some(start + SYNC));
+    }
+
+    #[test]
+    fn no_start_keeps_checking_and_late_status_retries_soon() {
+        let now = SystemTime::now();
+        let mut job = Job::new("rust".into(), false);
+        job.next_discovery = now + DISCOVERY;
+        let mut state = Snapshot {
+            running: true,
+            rewards: vec![Reward {
+                claimed: true,
+                ..available("one")
+            }],
+            ..Default::default()
+        };
+        job.schedule(&mut state, now);
+        job.wait_for_rewards(&mut state);
+        assert!(state.running);
+        assert_eq!(state.next_check, Some(now + DISCOVERY));
+        state.other_days = vec![campaign::Day {
+            campaign: "day two".into(),
+            period: Period::Upcoming,
+            window: campaign::Window {
+                start: Some(now.into()),
+                ..Default::default()
+            },
+            rewards: vec![],
+        }]
+        .into();
+        job.schedule(&mut state, now);
+        assert_eq!(state.next_check, Some(now + RECHECK));
+        assert_eq!(job.next_discovery, now + RECHECK);
+    }
+
+    #[test]
+    fn past_claims_are_scoped_and_stay_confirmed_across_a_stale_refresh() {
+        let day = |period, id: &str| campaign::Day {
+            period,
+            campaign: id.to_owned(),
+            window: campaign::Window::default(),
+            rewards: vec![available(id)],
+        };
+        let days = vec![
+            day(Period::Past, "past"),
+            day(Period::Upcoming, "future"),
+            day(Period::Received, "receipt"),
+        ];
+        let mut state = Snapshot {
+            rewards: vec![available("today")],
+            other_days: days.clone().into(),
+            ..Default::default()
+        };
+        let ids = ["future", "past", "past", "receipt", "gone"].map(str::to_owned);
+        let mut requests = vec![];
+        state
+            .claim_selected(&ids, &AtomicBool::new(false), |id| {
+                requests.push(id.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(requests, ["past"]);
+        assert!(state.rewards[0].ready());
+        assert!(state.other_days[0].rewards[0].claimed);
+        assert!(!state.refresh_rewards(vec![available("today")], days));
+        assert!(state.other_days[0].rewards[0].claimed);
+        assert!(!state.other_days[0].rewards[0].ready());
+    }
+
+    #[test]
+    fn only_one_manual_claim_is_queued_at_a_time() {
+        let (tx, rx) = mpsc::channel();
+        let engine = Engine {
+            state: Arc::new(Mutex::new(Session::default())),
+            tx,
+            cancel: Arc::new(AtomicBool::new(false)),
+            claiming: Arc::new(AtomicBool::new(false)),
+        };
+        engine.send(Command::Claim(vec!["a".into()]));
+        engine.send(Command::Claim(vec!["a".into(), "b".into()]));
+        assert!(engine.snapshot().claiming);
+        assert!(matches!(rx.try_recv(), Ok(Command::Claim(ids)) if ids == ["a"]));
+        assert!(rx.try_recv().is_err());
+        engine.claiming.store(false, Ordering::Release);
+        engine.send(Command::Claim(vec!["b".into()]));
+        assert!(matches!(rx.try_recv(), Ok(Command::Claim(ids)) if ids == ["b"]));
+    }
+
+    #[test]
+    fn single_claim_matches_the_instance_not_the_name() {
+        let mut rewards = [available("a"), available("b")];
+        let ids = ["gone".into(), "b".into()];
+        let mut requests = Vec::new();
+        for _ in 0..2 {
+            claim_rewards(&mut rewards, &ids, &AtomicBool::new(false), |id| {
+                requests.push(id.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(requests, ["b"]);
+        assert!(rewards[0].ready());
+        assert!(rewards[1].claimed && !rewards[1].ready());
+    }
+
+    #[test]
+    fn batch_claims_keep_partial_success_and_allow_retry() {
+        let mut rewards = [available("a"), available("b"), Reward::default()];
+        let ids = ["a".into(), "a".into(), "b".into()];
+        let mut requests = Vec::new();
+        let result = claim_rewards(&mut rewards, &ids, &AtomicBool::new(false), |id| {
+            requests.push(id.to_owned());
+            ensure!(id != "a", "offline");
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(requests, ["a", "b"]);
+        assert!(rewards[0].ready() && rewards[1].claimed && !rewards[2].claimed);
+        claim_rewards(&mut rewards, &ids, &AtomicBool::new(false), |id| {
+            assert_eq!(id, "a");
+            Ok(())
+        })
+        .unwrap();
+        assert!(rewards[0].claimed);
+    }
+
+    #[test]
+    fn stop_interrupts_batch_before_next_request() {
+        let mut rewards = [available("a"), available("b")];
+        let cancel = AtomicBool::new(false);
+        claim_rewards(&mut rewards, &["a".into(), "b".into()], &cancel, |_| {
+            cancel.store(true, Ordering::Release);
+            Ok(())
+        })
+        .unwrap();
+        assert!(rewards[0].claimed && rewards[1].ready());
+    }
+
+    #[test]
+    fn tv_inventory_survives_a_missing_dashboard() {
+        let data = json!({"currentUser":{"inventory":{"dropCampaignsInProgress":[{
+            "id":"eft", "status":"ACTIVE", "game":{"name":"Escape from Tarkov"},
+            "timeBasedDrops":[{"id":"timed","requiredMinutesWatched":60,
+                "self":{"isClaimed":false,"currentMinutesWatched":17}}]
+        }]}}});
+        let now = chrono::Utc::now();
+        let slug = "escape-from-tarkov";
+        let known = campaign::catalogue(&data, &[], slug, now).current;
+        for result in [Ok(None), Err(anyhow::anyhow!("dashboard unavailable"))] {
+            let extra =
+                supplemental_campaigns(result, !known.is_empty(), || unreachable!()).unwrap();
+            let campaigns = campaign::catalogue(&data, &extra, slug, now).current;
+            assert!(campaigns[0].active);
+            assert_eq!(campaigns[0].rewards[0].current, 17);
+        }
+    }
+
+    #[test]
+    fn missing_game_and_null_dashboard_use_channel_offers() {
+        let offers =
+            supplemental_campaigns(Ok(None), false, || Ok(vec![json!({"id":"offer"})])).unwrap();
+        assert_eq!(offers[0]["id"], "offer");
+    }
+}
