@@ -164,7 +164,7 @@ fn day(
             arrow + direction * 2.5,
             arrow - direction * 2.5 + normal * 4.5,
         ],
-        Stroke::new(2., LILAC),
+        Stroke::new(2.0_f32, LILAC),
     );
     let badge = painter.text(
         rect.right_center() - vec2(14., 0.),
@@ -288,7 +288,7 @@ fn reward_card(
     let mut clicked = false;
     Frame::new()
         .fill(PANEL)
-        .stroke(Stroke::new(1., border))
+        .stroke(Stroke::new(1.0_f32, border))
         .corner_radius(12)
         .inner_margin(Margin::symmetric(10, 9))
         .show(ui, |ui| {
@@ -361,13 +361,13 @@ fn progress_ring(
     let painter = ui.painter();
     let center = rect.center();
     let radius = DIAMETER / 2. - 2.;
-    let stroke = Stroke::new(4., accent);
+    let stroke = Stroke::new(4.0_f32, accent);
     let current = reward.current.min(reward.required);
     if reward.claimed || reward.ready() || (reward.required > 0 && current == reward.required) {
         painter.circle_filled(center, radius, accent.gamma_multiply(0.10));
         painter.circle_stroke(center, radius, stroke);
     } else {
-        painter.circle_stroke(center, radius, Stroke::new(4., BORDER));
+        painter.circle_stroke(center, radius, Stroke::new(4.0_f32, BORDER));
         if current > 0 {
             let fraction = current as f32 / reward.required as f32;
             let steps = (64. * fraction).ceil() as usize;
@@ -421,9 +421,9 @@ fn progress_ring(
                 at + vec2(10., -7.) * scale,
             ],
             if art.is_some() {
-                Stroke::new(2., BG)
+                Stroke::new(2.0_f32, BG)
             } else {
-                Stroke::new(3., GREEN)
+                Stroke::new(3.0_f32, GREEN)
             },
         );
     } else if art.is_none() {

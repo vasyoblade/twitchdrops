@@ -127,20 +127,20 @@ fn configure(ctx: &Context) {
         style.visuals.text_edit_bg_color = Some(BG);
         style.visuals.hyperlink_color = LILAC;
         style.visuals.selection.bg_fill = VIOLET;
-        style.visuals.selection.stroke = Stroke::new(1.7, Color32::WHITE);
+        style.visuals.selection.stroke = Stroke::new(1.7_f32, Color32::WHITE);
         let widgets = &mut style.visuals.widgets;
-        widgets.noninteractive.bg_stroke = Stroke::new(1., BORDER);
-        widgets.inactive.bg_stroke = Stroke::new(1., BORDER);
+        widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
+        widgets.inactive.bg_stroke = Stroke::new(1.0_f32, BORDER);
         widgets.inactive.weak_bg_fill = BORDER;
-        widgets.hovered.bg_stroke = Stroke::new(1., LILAC);
-        widgets.active.bg_stroke = Stroke::new(1., LILAC);
+        widgets.hovered.bg_stroke = Stroke::new(1.0_f32, LILAC);
+        widgets.active.bg_stroke = Stroke::new(1.0_f32, LILAC);
         for widget in [
             &mut widgets.inactive,
             &mut widgets.hovered,
             &mut widgets.active,
         ] {
             widget.corner_radius = 8.into();
-            widget.fg_stroke = Stroke::new(1.8, WHITE);
+            widget.fg_stroke = Stroke::new(1.8_f32, WHITE);
         }
     });
 }
@@ -154,7 +154,7 @@ fn card() -> Frame {
         .inner_margin(18)
         .fill(PANEL)
         .corner_radius(14)
-        .stroke(Stroke::new(1., BORDER))
+        .stroke(Stroke::new(1.0_f32, BORDER))
 }
 
 fn primary(label: &str, width: f32) -> Button<'static> {

@@ -46,7 +46,7 @@ enum Event {
 impl Updater {
     pub fn button(&mut self, ui: &mut Ui) {
         let label = match self.state {
-            State::Available(_) => "Обновить",
+            State::Available(_) => "Есть обновление",
             State::Downloading { .. } | State::Verifying | State::Installing(_) => "Обновление…",
             _ => "Обновления",
         };
@@ -153,6 +153,10 @@ impl Updater {
     }
 
     pub fn show(&mut self, ctx: &Context) {
+        // One silent, anonymous check at launch. Only a click downloads a ZIP.
+        if matches!(self.state, State::Idle) {
+            self.start(ctx, None);
+        }
         self.poll(ctx);
         if !self.open {
             return;

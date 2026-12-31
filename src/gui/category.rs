@@ -233,7 +233,7 @@ impl CategoryField {
                     .inner_margin(5)
                     .corner_radius(8)
                     .fill(PANEL)
-                    .stroke(Stroke::new(1., BORDER)),
+                    .stroke(Stroke::new(1.0_f32, BORDER)),
             )
             .gap(4.)
             .width(input.rect.width())

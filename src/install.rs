@@ -71,6 +71,33 @@ fn verify(app: &Path, version: &str) -> Result<()> {
     Ok(())
 }
 
+// Apple's mach-o/fat.h stores the architecture table in big-endian order.
+// Check the two CPU types here, then codesign verifies every slice in verify().
+fn universal_macho(mut input: impl Read) -> io::Result<bool> {
+    let mut header = [0; 8];
+    input.read_exact(&mut header)?;
+    let width = match u32::from_be_bytes(header[..4].try_into().unwrap()) {
+        0xcafe_babe => 20, // fat_arch
+        0xcafe_babf => 32, // fat_arch_64
+        _ => return Ok(false),
+    };
+    let count = u32::from_be_bytes(header[4..].try_into().unwrap());
+    if !(2..=32).contains(&count) {
+        return Ok(false);
+    }
+    let (mut intel, mut arm) = (false, false);
+    for _ in 0..count {
+        let mut entry = [0; 32];
+        input.read_exact(&mut entry[..width])?;
+        match u32::from_be_bytes(entry[..4].try_into().unwrap()) {
+            0x0100_0007 => intel = true, // CPU_TYPE_X86_64
+            0x0100_000c => arm = true,   // CPU_TYPE_ARM64
+            _ => {}
+        }
+    }
+    Ok(intel && arm)
+}
+
 // The workflow packages exactly these four files. Stream their contents to
 // fixed new paths, so no ZIP entry (even a symlink) gets to choose a destination.
 fn unpack(work: &Path, app: &Path) -> Result<()> {
@@ -107,12 +134,9 @@ fn unpack(work: &Path, app: &Path) -> Result<()> {
         );
         file.sync_all()?;
     }
-    let arch = Command::new("/usr/bin/lipo")
-        .arg(app.join(EXECUTABLE))
-        .args(["-verify_arch", "arm64", "x86_64"])
-        .output()?;
     ensure!(
-        arch.status.success(),
+        universal_macho(File::open(app.join(EXECUTABLE))?)
+            .context("Не удалось прочитать архитектуры приложения")?,
         "Обновление не поддерживает обе архитектуры Mac"
     );
     Ok(())
@@ -281,6 +305,33 @@ impl Prepared {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "GitHub Actions supplies a freshly packaged universal ZIP"]
+    fn packaged_update_is_installable() -> Result<()> {
+        let work = PathBuf::from(env::var_os("DROPS_VERIFY").context("Нет папки проверки")?);
+        let app = work.join("Drops.app");
+        ensure!(!app.exists(), "Папка проверки должна быть пустой");
+        unpack(&work, &app)?;
+        verify(&app, VERSION)?;
+        Ok(())
+    }
+
+    #[test]
+    fn both_macho_table_formats_require_intel_and_apple_silicon() {
+        for (magic, width) in [(0xcafe_babe_u32, 20), (0xcafe_babf, 32)] {
+            let mut table = vec![0; 8 + 2 * width];
+            table[..4].copy_from_slice(&magic.to_be_bytes());
+            table[4..8].copy_from_slice(&2_u32.to_be_bytes());
+            table[8..12].copy_from_slice(&0x0100_0007_u32.to_be_bytes());
+            table[8 + width..12 + width].copy_from_slice(&0x0100_000c_u32.to_be_bytes());
+            assert!(universal_macho(&table[..]).unwrap());
+            assert!(universal_macho(&table[..table.len() - 1]).is_err());
+            table[8..12].copy_from_slice(&0x0100_000c_u32.to_be_bytes());
+            assert!(!universal_macho(&table[..]).unwrap());
+        }
+        assert!(!universal_macho(&[0; 8][..]).unwrap());
+    }
 
     #[test]
     fn only_replace_the_running_bundle_even_when_renamed() {

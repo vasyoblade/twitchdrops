@@ -11,6 +11,7 @@ permissions:
 
 env:
   ARCHIVE: Drops-macOS-universal.zip
+  INSTALLER: Drops-macOS-universal.dmg
 
 jobs:
   macos:
@@ -45,10 +46,27 @@ jobs:
           ./scripts/package-macos.sh
 
           cd target/release
-          lipo Drops.app/Contents/MacOS/drops -verify_arch arm64 x86_64
+          lipo Drops.app/Contents/MacOS/drops -verify_arch arm64
+          lipo Drops.app/Contents/MacOS/drops -verify_arch x86_64
           codesign --verify --strict --all-architectures Drops.app
           ditto -c -k --keepParent Drops.app "$ARCHIVE"
           shasum -a 256 "$ARCHIVE" > "$ARCHIVE.sha256"
+
+      - name: Verify the packaged ZIP with the in-app installer
+        if: github.ref_type == 'tag'
+        run: |
+          export DROPS_VERIFY=$(mktemp -d "$RUNNER_TEMP/verify.XXXXXXXX")
+          cp "target/release/$ARCHIVE" "$DROPS_VERIFY/release.zip"
+          cargo +stable test --locked install::tests::packaged_update_is_installable -- --ignored --exact
+
+      - name: Create and inspect the Finder disk image
+        if: github.ref_type == 'tag'
+        run: |
+          python3 -m venv "$RUNNER_TEMP/dmg-tools"
+          source "$RUNNER_TEMP/dmg-tools/bin/activate"
+          python -m pip install --disable-pip-version-check 'dmgbuild==2.0.0'
+          xcrun swift scripts/dmg-background.swift target/release
+          bash scripts/package-dmg.sh
 
       - name: Stage release assets
         if: github.ref_type == 'tag'
@@ -58,6 +76,8 @@ jobs:
           path: |
             target/release/${{ env.ARCHIVE }}
             target/release/${{ env.ARCHIVE }}.sha256
+            target/release/${{ env.INSTALLER }}
+            target/release/${{ env.INSTALLER }}.sha256
           if-no-files-found: error
           compression-level: 0
           overwrite: true
@@ -81,6 +101,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           sha256sum "$ARCHIVE" | cmp - "$ARCHIVE.sha256"
+          sha256sum "$INSTALLER" | cmp - "$INSTALLER.sha256"
           tag="$GITHUB_REF_NAME"
           if draft=$(gh release view "$tag" --json isDraft --jq '.isDraft'); then
             if [[ "$draft" != true ]]; then
@@ -89,15 +110,14 @@ jobs:
             fi
           else
             gh release create "$tag" --verify-tag --draft --title "Drops $tag" \
-              --notes "macOS · Apple Silicon и Intel. Распакуйте ZIP и замените прежний Drops.app."
+              --notes "Для Mac с Apple Silicon и Intel. Откройте Drops-macOS-universal.dmg и перетащите Drops в «Программы». Если приложение уже установлено, закройте его и выберите «Заменить». ZIP используется для обновления из приложения. Подпись локальная, без нотарификации Apple."
           fi
-          gh release upload "$tag" "$ARCHIVE" "$ARCHIVE.sha256" --clobber
+          gh release upload "$tag" "$ARCHIVE" "$ARCHIVE.sha256" "$INSTALLER" "$INSTALLER.sha256" --clobber
           gh release edit "$tag" --draft=false --latest
 
-      # Private repositories require authentication to read the Releases API.
-      # Expose the same two assets through a single fetch over the user's SSH
-      # remote, without adding binaries to the source branch's history.
+      # Last compatibility mirror for 0.2.8, which can only fetch via SSH.
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        if: github.ref_name == 'v0.2.9'
         with:
           path: mirror
           ref: ${{ github.sha }}
@@ -106,6 +126,7 @@ jobs:
           sparse-checkout-cone-mode: false
 
       - name: Mirror the published ZIP to a separate macOS tag
+        if: github.ref_name == 'v0.2.9'
         working-directory: mirror
         env:
           GH_TOKEN: ${{ github.token }}
