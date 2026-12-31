@@ -296,17 +296,24 @@ mod tests {
     fn replace_test_copy() -> Result<()> {
         let root = PathBuf::from(env::var_os("DROPS_TEST_ROOT").context("Missing test directory")?);
         let exe = target()?;
-        ensure!(
-            exe == root.join("Drops CI app.exe"),
-            "Wrong test executable"
-        );
+        // GetModuleFileNameW and the temporary folder may spell the same
+        // path differently (verbatim prefix, short directory names).
+        let expected = root.join("Drops CI app.exe");
+        assert_eq!(exe.canonicalize()?, expected.canonicalize()?);
         let download = root.join("update.exe");
         let hash = sha256(&download)?;
         let original = sha256(&exe)?;
         let make = || prepare(&download, "999.0.0", &hash);
         // A failed launch must put the working binary back before retrying.
-        let rejected = make()?.replace(|_| Err(io::Error::other("test launch failure")));
-        assert!(rejected.is_err());
+        let mut attempted = false;
+        let rejected = make()?.replace(|_| {
+            attempted = true;
+            Err(io::Error::other("test launch failure"))
+        });
+        ensure!(
+            attempted && rejected.is_err(),
+            "Rollback was not exercised: {rejected:?}"
+        );
         assert_eq!(sha256(&exe)?, original);
         make()?.replace(|cmd| {
             cmd.arg("--version")
@@ -351,7 +358,8 @@ mod tests {
             }
             ensure!(
                 start.elapsed() < Duration::from_secs(25),
-                "Updated copy did not restart or remove backup"
+                "Restart check failed: clean={clean}, output={:?}",
+                fs::read_to_string(&output)
             );
             thread::sleep(Duration::from_millis(100));
         }
