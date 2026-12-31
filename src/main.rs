@@ -9,12 +9,15 @@ mod engine;
 mod gui;
 #[cfg(target_os = "macos")]
 mod install;
+#[cfg(windows)]
+#[path = "install_windows.rs"]
+mod install;
 mod playlist;
 #[cfg(target_os = "macos")]
 mod power;
 mod search;
 mod twitch;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod updates;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -97,6 +100,8 @@ fn default_dir() -> Result<PathBuf> {
 }
 
 fn main() -> Result<()> {
+    #[cfg(windows)]
+    install::finish_restart();
     // Explorer launches the GUI without a console. Reuse the caller's console
     // for command-line invocations, including clap's --help and --version.
     #[cfg(all(windows, not(debug_assertions), not(test)))]

@@ -20,18 +20,28 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Test on Windows x64
+      - name: Set up Rust
         run: |
           rustup toolchain install stable --profile minimal --target x86_64-pc-windows-msvc
-          cargo +stable test --release --locked --target x86_64-pc-windows-msvc
+          rustup default stable
+
+      - name: Restore Windows dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: windows-x64-static
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Test on Windows x64
+        run: cargo +stable test --release --locked --target x86_64-pc-windows-msvc
 
       - name: Build and verify Drops.exe
-        if: github.ref_type == 'tag'
+        if: github.event_name != 'pull_request'
         shell: pwsh
         run: |
           cargo +stable build --release --locked --target x86_64-pc-windows-msvc
           if ($LASTEXITCODE -ne 0) { throw "Windows build failed" }
-          $version = $env:GITHUB_REF_NAME -replace '^v', ''
+          $version = (cargo +stable metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages[0].version
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -ne "v$version") { throw "Unexpected release tag" }
           New-Item -ItemType Directory -Path dist | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/drops.exe dist/Drops.exe
           $file = Get-Item dist/Drops.exe
@@ -50,6 +60,12 @@ jobs:
           $hash = (Get-FileHash -Algorithm SHA256 $file.FullName).Hash.ToLowerInvariant()
           Set-Content -Path dist/Drops.exe.sha256 -Value "$hash  Drops.exe`n" -NoNewline -Encoding ascii
           Write-Output "Verified Drops $version for Windows x64 ($hash)"
+
+      - name: Verify EXE replacement, rollback and restart
+        if: github.event_name != 'pull_request'
+        run: |
+          $env:DROPS_VERIFY_EXE = (Resolve-Path dist/Drops.exe).Path
+          cargo +stable test --release --locked --target x86_64-pc-windows-msvc install::tests::update_running_exe_and_restart -- --ignored --exact
 
       - name: Stage Windows release assets
         if: github.ref_type == 'tag'

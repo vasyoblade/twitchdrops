@@ -13,7 +13,7 @@ use eframe::egui::{
 mod category;
 mod rewards;
 mod thumbnails;
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", windows))]
 mod updater;
 use crate::engine::{Command, Engine, Snapshot};
 use crate::search::Search;
@@ -98,8 +98,9 @@ impl eframe::App for App {
             if previous != self.view.keep_awake || matches!(action, Some(Command::Start { .. })) {
                 self.engine.keep_awake(self.view.keep_awake);
             }
-            self.view.updater.show(ctx);
         }
+        #[cfg(any(target_os = "macos", windows))]
+        self.view.updater.show(ctx);
         if let Some(command) = action {
             if matches!(
                 command,
@@ -184,7 +185,7 @@ struct View {
     keep_awake: bool,
     #[cfg(target_os = "macos")]
     sleep_save_failed: bool,
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", windows))]
     updater: updater::Updater,
 }
 
@@ -206,7 +207,7 @@ impl View {
             keep_awake: false,
             #[cfg(target_os = "macos")]
             sleep_save_failed: false,
-            #[cfg(target_os = "macos")]
+            #[cfg(any(target_os = "macos", windows))]
             updater: updater::Updater::default(),
         }
     }
@@ -231,9 +232,9 @@ impl View {
                         .auto_shrink([false, false])
                         .show(ui, |ui| action = self.controls(ui, state));
                 });
-                #[cfg(target_os = "macos")]
+                #[cfg(any(target_os = "macos", windows))]
                 self.updater.footer(ui);
-                #[cfg(not(target_os = "macos"))]
+                #[cfg(not(any(target_os = "macos", windows)))]
                 ui.label(text(VERSION_LABEL, 13., MUTED));
             });
 

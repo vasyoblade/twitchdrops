@@ -1,6 +1,6 @@
 use std::{
     f32::consts::{FRAC_PI_2, TAU},
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::Command,
     sync::mpsc::{self, Receiver, TryRecvError},
     time::Duration,
@@ -50,7 +50,7 @@ enum Event {
 }
 
 fn prepare_update(release: &Release, emit: impl Fn(Event)) -> anyhow::Result<State> {
-    // Check the installation before touching the network or Downloads.
+    // Check the installation before starting the download.
     install::preflight()?;
     let archive = updates::download(release, |done| {
         emit(Event::State(if done == release.bytes {
@@ -65,6 +65,42 @@ fn prepare_update(release: &Release, emit: impl Fn(Event)) -> anyhow::Result<Sta
     emit(Event::Saved(archive.path.clone()));
     let prepared = install::prepare(&archive.path, &release.version.to_string(), &archive.sha256)?;
     Ok(State::Installing(prepared))
+}
+
+#[cfg(target_os = "macos")]
+fn install_recovery(ui: &mut Ui, saved: Option<&Path>) {
+    if let Some(path) = saved {
+        ui.label(text(
+            "Проверенный архив сохранён в «Загрузках».",
+            13.,
+            MUTED,
+        ));
+        if ui.button("Показать в Finder").clicked() {
+            let _ = Command::new("/usr/bin/open").arg("-R").arg(path).status();
+        }
+    }
+}
+
+#[cfg(windows)]
+fn install_recovery(ui: &mut Ui, saved: Option<&Path>) {
+    if let Some(path) = saved {
+        ui.label(text("Проверенный файл обновления сохранён.", 13., MUTED));
+        if ui
+            .button("Показать в папке")
+            .on_hover_text(path.display().to_string())
+            .clicked()
+        {
+            let root = std::env::var_os("SystemRoot").unwrap_or_else(|| r"C:\Windows".into());
+            let _ = Command::new(PathBuf::from(root).join("explorer.exe"))
+                .arg("/select,")
+                .arg(path)
+                .spawn();
+        }
+    }
+    ui.hyperlink_to(
+        "Скачать Drops.exe",
+        "https://github.com/vasyoblade/twitchdrops/releases/latest/download/Drops.exe",
+    );
 }
 
 impl Updater {
@@ -98,7 +134,7 @@ impl Updater {
                 true,
                 Some(*done as f32 / *total as f32),
             ),
-            State::Verifying => ("100%".into(), "Проверяю архив…".into(), true, Some(1.)),
+            State::Verifying => ("100%".into(), "Проверяю обновление…".into(), true, Some(1.)),
             State::Installing(_) => (
                 "Установка".into(),
                 "Устанавливаю обновление…".into(),
@@ -181,8 +217,7 @@ impl Updater {
 
     fn poll(&mut self, ctx: &Context) {
         if matches!(self.state, State::Installing(_)) {
-            // Wait until the application has rendered "Устанавливаю" before
-            // performing the short atomic swap. Preparation was off-thread.
+            // Let the app render "Установка" before handing off the prepared update.
             if let State::Installing(prepared) =
                 std::mem::replace(&mut self.state, State::Restarting)
             {
@@ -215,7 +250,7 @@ impl Updater {
     }
 
     pub fn show(&mut self, ctx: &Context) {
-        // One silent, anonymous check at launch. Only a click downloads a ZIP.
+        // One silent, anonymous check at launch. Only a click downloads an update.
         if matches!(self.state, State::Idle) {
             self.start(ctx, None);
         }
@@ -296,16 +331,8 @@ impl Updater {
                             }
                         });
                         if !success {
-                            if let Some(path) = &self.saved {
-                                ui.label(text(
-                                    "Проверенный архив сохранён в «Загрузках».",
-                                    13.,
-                                    MUTED,
-                                ));
-                                if ui.button("Показать в Finder").clicked() {
-                                    let _ =
-                                        Command::new("/usr/bin/open").arg("-R").arg(path).status();
-                                }
+                            if self.installing {
+                                install_recovery(ui, self.saved.as_deref());
                             }
                             if ui
                                 .link(text("Повторить проверку", 14., LILAC).strong())
@@ -559,7 +586,33 @@ mod tests {
         assert!(labels.iter().any(|s| s == "Релиз недоступен"));
         assert!(labels.iter().any(|s| s == "Повторить проверку"));
         assert!(!labels.iter().any(|s| s.contains("последняя версия")));
+        assert!(!labels.iter().any(|s| s.contains("Скачать Drops.exe")));
         frame(&ctx, &mut updater, 11.);
         assert!(!updater.open);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn failed_install_offers_manual_download_and_reveals_only_verified_files() {
+        for saved in [
+            None,
+            Some(PathBuf::from(r"C:\My Updates\Drops-1.2.3-Windows.exe")),
+        ] {
+            let ctx = Context::default();
+            let mut updater = Updater {
+                open: true,
+                installing: true,
+                state: State::Failed("Установка прервана".into()),
+                saved,
+                ..Default::default()
+            };
+            frame(&ctx, &mut updater, 0.);
+            let labels = frame(&ctx, &mut updater, 12.);
+            assert!(labels.iter().any(|s| s.contains("Скачать Drops.exe")));
+            assert_eq!(
+                labels.iter().any(|s| s == "Показать в папке"),
+                updater.saved.is_some()
+            );
+        }
     }
 }

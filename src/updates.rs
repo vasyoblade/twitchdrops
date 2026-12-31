@@ -1,12 +1,13 @@
 //! Anonymous GitHub Releases client. No Twitch cookies, SSH keys or Git installation.
 use std::{
     env,
-    fs::{self, DirBuilder, File},
+    fs::{self, File},
     io::{Read, Write},
-    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
+#[cfg(unix)]
+use std::{fs::DirBuilder, os::unix::fs::DirBuilderExt};
 
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::{StatusCode, blocking::Client, redirect::Policy};
@@ -16,7 +17,13 @@ use serde::Deserialize;
 use url::Url;
 
 const REPO: &str = "vasyoblade/twitchdrops";
-const ZIP: &str = "Drops-macOS-universal.zip";
+const PLATFORM: &str = if cfg!(windows) { "Windows" } else { "macOS" };
+const ASSET: &str = if cfg!(windows) {
+    "Drops.exe"
+} else {
+    "Drops-macOS-universal.zip"
+};
+const EXTENSION: &str = if cfg!(windows) { "exe" } else { "zip" };
 const MAX_BYTES: u64 = 100 * 1024 * 1024;
 
 #[derive(Clone, Debug)]
@@ -65,7 +72,7 @@ fn github_asset(url: &Url) -> bool {
 
 fn client() -> Result<Client> {
     Ok(Client::builder()
-        .user_agent(concat!("Drops-macOS/", env!("CARGO_PKG_VERSION")))
+        .user_agent(format!("Drops-{PLATFORM}/{}", env!("CARGO_PKG_VERSION")))
         .https_only(true)
         .connect_timeout(Duration::from_secs(12))
         .timeout(Duration::from_secs(300))
@@ -94,8 +101,8 @@ fn newer(release: Published, local: &Version) -> Result<Option<Release>> {
     let asset = release
         .assets
         .into_iter()
-        .find(|asset| asset.name == ZIP && asset.state == "uploaded")
-        .context("В релизе пока нет приложения для macOS")?;
+        .find(|asset| asset.name == ASSET && asset.state == "uploaded")
+        .with_context(|| format!("В релизе пока нет приложения для {PLATFORM}"))?;
     ensure!(
         (1..=MAX_BYTES).contains(&asset.size),
         "Неверный размер обновления"
@@ -135,16 +142,39 @@ pub fn check() -> Result<Option<Release>> {
     newer(release, &Version::parse(env!("CARGO_PKG_VERSION"))?)
 }
 
+#[cfg(windows)]
+fn download_dir() -> Result<PathBuf> {
+    let local = match env::var_os("LOCALAPPDATA").filter(|path| !path.is_empty()) {
+        Some(path) => PathBuf::from(path),
+        None => env::home_dir()
+            .context("Нет домашней папки")?
+            .join("AppData")
+            .join("Local"),
+    };
+    ensure!(local.is_absolute(), "Неверный путь LOCALAPPDATA");
+    let dir = local.join("drops").join("updates");
+    fs::create_dir_all(&dir).context("Не удалось создать папку обновлений")?;
+    Ok(dir)
+}
+
+#[cfg(not(windows))]
+fn download_dir() -> Result<PathBuf> {
+    Ok(env::home_dir()
+        .context("Нет домашней папки")?
+        .join("Downloads"))
+}
+
 struct Staging(PathBuf);
 
 impl Staging {
     fn new(dir: &Path) -> Result<Self> {
         let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
         let path = dir.join(format!(".drops-{}-{stamp}", std::process::id()));
-        DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
-            .context("Нет доступа к папке «Загрузки»")?;
+        #[cfg(unix)]
+        let created = DirBuilder::new().mode(0o700).create(&path);
+        #[cfg(not(unix))]
+        let created = fs::create_dir(&path);
+        created.with_context(|| format!("Нет доступа к папке «{}»", dir.display()))?;
         Ok(Self(path))
     }
 }
@@ -174,7 +204,12 @@ pub fn sha256(path: &Path) -> Result<String> {
         .collect())
 }
 
-fn save_zip(file: &Path, downloads: &Path, version: &Version) -> Result<PathBuf> {
+fn save_download(file: &Path, downloads: &Path, release: &Release) -> Result<Archive> {
+    let sha256 = sha256(file)?;
+    ensure!(
+        sha256 == release.digest,
+        "Контрольная сумма SHA-256 не совпала. Обновление отклонено."
+    );
     // Publish atomically on the same volume without replacing existing downloads.
     for i in 0..100 {
         let suffix = if i == 0 {
@@ -182,14 +217,22 @@ fn save_zip(file: &Path, downloads: &Path, version: &Version) -> Result<PathBuf>
         } else {
             format!(" ({i})")
         };
-        let target = downloads.join(format!("Drops-{version}-macOS{suffix}.zip"));
+        let target = downloads.join(format!(
+            "Drops-{}-{PLATFORM}{suffix}.{EXTENSION}",
+            release.version
+        ));
         match fs::hard_link(file, &target) {
-            Ok(()) => return Ok(target),
+            Ok(()) => {
+                return Ok(Archive {
+                    path: target,
+                    sha256,
+                });
+            }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(e) => return Err(e).context("Не удалось сохранить ZIP в «Загрузки»"),
+            Err(e) => return Err(e).context("Не удалось сохранить файл обновления"),
         }
     }
-    bail!("В «Загрузках» слишком много копий этого обновления")
+    bail!("В папке слишком много копий этого обновления")
 }
 
 fn receive(
@@ -218,7 +261,7 @@ fn receive(
             last_percent = percent;
         }
     }
-    ensure!(received == size, "Архив загружен не полностью");
+    ensure!(received == size, "Обновление загружено не полностью");
     Ok(())
 }
 
@@ -227,14 +270,12 @@ pub fn download(release: &Release, progress: impl FnMut(u64)) -> Result<Archive>
         release.version > Version::parse(env!("CARGO_PKG_VERSION"))?,
         "Версия уже установлена"
     );
-    let downloads = env::home_dir()
-        .context("Нет домашней папки")?
-        .join("Downloads");
+    let downloads = download_dir()?;
     let dir = Staging::new(&downloads)?;
-    let path = dir.0.join(ZIP);
+    let path = dir.0.join(ASSET);
     // Construct the URL from a validated version and the fixed repository.
     let url = format!(
-        "https://github.com/{REPO}/releases/download/v{}/{ZIP}",
+        "https://github.com/{REPO}/releases/download/v{}/{ASSET}",
         release.version
     );
     let response = client()?
@@ -244,57 +285,82 @@ pub fn download(release: &Release, progress: impl FnMut(u64)) -> Result<Archive>
         .context("Не удалось скачать обновление")?;
     ensure!(
         response.status() == StatusCode::OK && github_asset(response.url()),
-        "GitHub не вернул ZIP обновления"
+        "GitHub не вернул файл обновления"
     );
     ensure!(
         response
             .content_length()
             .is_none_or(|length| length == release.bytes),
-        "Размер ZIP изменился. Проверьте обновления заново."
+        "Размер файла изменился. Проверьте обновления заново."
     );
     let mut file = File::create_new(&path)?;
     receive(response, &mut file, release.bytes, progress)?;
     file.sync_all()?;
     drop(file);
-    let sha256 = sha256(&path)?;
-    ensure!(
-        sha256 == release.digest,
-        "Контрольная сумма SHA-256 не совпала. Обновление отклонено."
-    );
-    Ok(Archive {
-        path: save_zip(&path, &downloads, &release.version)?,
-        sha256,
-    })
+    save_download(&path, &downloads, release)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    #[test]
-    fn only_complete_stable_newer_mac_releases() {
-        let release = |tag: &str| Published {
+    fn release(tag: &str) -> Published {
+        let asset = |name: &str, size, hash: &str| Asset {
+            name: name.into(),
+            size,
+            state: "uploaded".into(),
+            digest: Some(format!("sha256:{}", hash.repeat(64))),
+        };
+        Published {
             tag_name: tag.into(),
             draft: false,
             prerelease: false,
-            assets: vec![Asset {
-                name: ZIP.into(),
-                size: 100,
-                state: "uploaded".into(),
-                digest: Some(format!("sha256:{}", "1".repeat(64))),
-            }],
-        };
+            assets: vec![
+                asset("Drops-macOS-universal.zip", 100, "A"),
+                asset("Drops.exe", 200, "B"),
+            ],
+        }
+    }
+
+    #[test]
+    fn stable_newer_release_selects_the_platform_asset() {
         let local = Version::new(0, 2, 9);
-        for tag in ["v0.2.8", "v0.2.9", "v0.3.0-beta.1"] {
+        for tag in ["v0.2.8", "v0.2.9", "v0.3.0-beta.1", "v0.3.0+build"] {
             assert!(newer(release(tag), &local).unwrap().is_none());
         }
-        assert_eq!(
-            newer(release("v0.2.10"), &local).unwrap().unwrap().version,
-            Version::new(0, 2, 10)
-        );
-        let mut invalid = release("v0.3.0");
-        invalid.assets[0].digest = None;
-        assert!(newer(invalid, &local).is_err());
+        let mut draft = release("v0.3.0");
+        draft.draft = true;
+        assert!(newer(draft, &local).unwrap().is_none());
+        let mut prerelease = release("v0.3.0");
+        prerelease.prerelease = true;
+        assert!(newer(prerelease, &local).unwrap().is_none());
+        let selected = newer(release("v0.2.10"), &local).unwrap().unwrap();
+        assert_eq!(selected.version, Version::new(0, 2, 10));
+        let (size, hash) = if cfg!(windows) {
+            (200, "b")
+        } else {
+            (100, "a")
+        };
+        assert_eq!(selected.bytes, size);
+        assert_eq!(selected.digest, hash.repeat(64));
+    }
+
+    #[test]
+    fn invalid_platform_asset_never_falls_back_to_another_platform() {
+        let rejected = |modify: fn(&mut Asset)| {
+            let mut invalid = release("v0.3.0");
+            let asset = invalid.assets.iter_mut().find(|a| a.name == ASSET).unwrap();
+            modify(asset);
+            assert!(newer(invalid, &Version::new(0, 2, 9)).is_err());
+        };
+        rejected(|a| a.name.push_str(".bak"));
+        rejected(|a| a.state = "starter".into());
+        rejected(|a| a.size = 0);
+        rejected(|a| a.size = MAX_BYTES + 1);
+        rejected(|a| a.digest = None);
+        rejected(|a| a.digest = Some("sha256:1234".into()));
+        rejected(|a| a.digest = Some(format!("sha256:{}", "x".repeat(64))));
+        rejected(|a| a.digest = Some(format!("sha512:{}", "0".repeat(64))));
     }
 
     #[test]
@@ -319,19 +385,32 @@ mod tests {
     }
 
     #[test]
-    fn existing_download_is_never_replaced() -> Result<()> {
+    fn only_verified_files_are_saved_and_existing_downloads_are_preserved() -> Result<()> {
         let dir = Staging::new(&env::temp_dir())?;
-        let file = dir.0.join("source");
-        fs::write(&file, b"abc")?;
-        let version = Version::new(1, 2, 3);
-        let existing = dir.0.join("Drops-1.2.3-macOS.zip");
+        let staging = Staging::new(&dir.0)?;
+        let file = staging.0.join(ASSET);
+        let release = Release {
+            version: Version::new(1, 2, 3),
+            bytes: 3,
+            digest: "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad".into(),
+        };
+        let (first, second) = if cfg!(windows) {
+            ("Drops-1.2.3-Windows.exe", "Drops-1.2.3-Windows (1).exe")
+        } else {
+            ("Drops-1.2.3-macOS.zip", "Drops-1.2.3-macOS (1).zip")
+        };
+        let existing = dir.0.join(first);
+        fs::write(&file, b"bad")?;
+        assert!(save_download(&file, &dir.0, &release).is_err());
+        assert!(!existing.exists());
         fs::write(&existing, b"old")?;
-        let zip = save_zip(&file, &dir.0, &version)?;
+        fs::write(&file, b"abc")?;
+        let saved = save_download(&file, &dir.0, &release)?;
+        drop(staging);
         assert_eq!(fs::read(existing)?, b"old");
-        assert_eq!(
-            sha256(&zip)?,
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-        );
+        assert_eq!(saved.path, dir.0.join(second));
+        assert_eq!(saved.sha256, release.digest);
+        assert_eq!(sha256(&saved.path)?, release.digest);
         Ok(())
     }
 }
