@@ -31,7 +31,17 @@ const CAMPAIGNS: &str = "https://www.twitch.tv/drops/campaigns";
 
 pub(super) fn show(ui: &mut Ui, state: &Snapshot, thumbnails: &mut Thumbnails) -> Option<Command> {
     let mut action = heading(ui, state);
-    if state.rewards.is_empty() && state.other_days.is_empty() {
+    let mut upcoming = state
+        .other_days
+        .iter()
+        .filter(|day| day.period == Period::Upcoming)
+        .peekable();
+    let mut past = state
+        .past_days()
+        .filter(|day| day.rewards.iter().any(Reward::ready))
+        .peekable();
+    let no_days = upcoming.peek().is_none() && past.peek().is_none();
+    if state.rewards.is_empty() && no_days {
         if state.running && state.updated.is_none() {
             placeholders(ui);
         } else {
@@ -48,41 +58,19 @@ pub(super) fn show(ui: &mut Ui, state: &Snapshot, thumbnails: &mut Thumbnails) -
         action = grid(ui, group, Period::Current, state, thumbnails).or(action);
         ui.add_space(6.);
     }
-    let mut days = |ui: &mut Ui, upcoming: bool| {
-        let mut action = None;
-        for other in state.other_days.iter() {
-            if upcoming == (other.period == Period::Upcoming) {
-                action = day(ui, other, state, thumbnails).or(action);
-            }
+    if upcoming.peek().is_some() {
+        section(ui, "Скоро");
+        for other in upcoming {
+            action = day(ui, other, state, thumbnails).or(action);
         }
-        action
-    };
-    if (state.other_days.iter()).any(|day| day.period == Period::Upcoming) {
-        section(ui, "Скоро", |_| ());
-        action = days(ui, true).or(action);
     }
-    if (state.other_days.iter()).any(|day| day.period != Period::Upcoming) {
-        // Twitch lists some past days without details. They may still hold
-        // rewards, which "Забрать всё" can't promise beforehand.
-        let unknown = state.ready_ids().next().is_none() && state.can_claim_all_days();
-        section(ui, "Прошлые дни", |ui| {
-            let enabled = !state.claiming && !state.busy;
-            if unknown
-                && ui
-                    .add_enabled_ui(enabled, |ui| {
-                        let label = "Проверить и забрать";
-                        widgets::button(ui, Tone::Quiet, None, label, vec2(0., 30.))
-                            .on_hover_text("Узнать у Twitch, не осталось ли там наград")
-                            .clicked()
-                    })
-                    .inner
-            {
-                action = Some(Command::ClaimAllDays);
-            }
-        });
-        action = days(ui, false).or(action);
+    if past.peek().is_some() {
+        section(ui, "Прошлые дни");
+        for other in past {
+            action = day(ui, other, state, thumbnails).or(action);
+        }
     }
-    if state.limited_catalogue && state.other_days.is_empty() {
+    if state.limited_catalogue && no_days {
         ui.label(text(
             "Общий каталог Twitch недоступен, поэтому других дней не видно.",
             13.,
@@ -124,17 +112,27 @@ fn heading(ui: &mut Ui, state: &Snapshot) -> Option<Command> {
         if state.claiming {
             ui.label(text("Забираю награды…", 13., MUTED));
             ui.add(Spinner::new().size(17.).color(LILAC));
-        } else if state.ready_ids().next().is_some() {
-            ui.add_enabled_ui(!state.busy, |ui| {
-                if widgets::button(
-                    ui,
+        } else if state.can_claim_all_days() {
+            // A hidden day can still need a Twitch lookup for missing claim IDs.
+            let (tone, icon, label, hint) = if state.ready_ids().next().is_some() {
+                (
                     Tone::Twitch,
                     Some(Icon::Gift),
                     "Забрать всё",
-                    vec2(0., 31.),
+                    "Все готовые награды этой игры, включая прошлые дни",
                 )
-                .on_hover_text("Все готовые награды этой игры, включая прошлые дни")
-                .clicked()
+            } else {
+                (
+                    Tone::Quiet,
+                    None,
+                    "Проверить и забрать",
+                    "Проверить у Twitch, остались ли награды за прошлые дни",
+                )
+            };
+            ui.add_enabled_ui(!state.busy, |ui| {
+                if widgets::button(ui, tone, icon, label, vec2(0., 31.))
+                    .on_hover_text(hint)
+                    .clicked()
                 {
                     action = Some(Command::ClaimAllDays);
                 }
@@ -185,7 +183,9 @@ fn empty(ui: &mut Ui, state: &Snapshot) {
             Icon::Gift.paint(p, rect.center(), 24., LILAC);
             ui.add_space(4.);
             ui.label(text(
-                if state.updated.is_none() {
+                if state.can_claim_all_days() {
+                    "Twitch ещё не подтвердил доступность наград за прошлые дни."
+                } else if state.updated.is_none() {
                     "Награды появятся после первой проверки."
                 } else if state.limited_catalogue {
                     "Общий каталог Twitch недоступен, а в инвентаре наград этой игры нет."
@@ -200,7 +200,7 @@ fn empty(ui: &mut Ui, state: &Snapshot) {
     });
 }
 
-fn section(ui: &mut Ui, name: &str, right: impl FnOnce(&mut Ui)) {
+fn section(ui: &mut Ui, name: &str) {
     ui.add_space(14.);
     let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 30.), Sense::hover());
     ui.painter().text(
@@ -210,7 +210,6 @@ fn section(ui: &mut Ui, name: &str, right: impl FnOnce(&mut Ui)) {
         heading_font(15.),
         WHITE,
     );
-    widgets::inside(ui, row, widgets::from_right(), right);
 }
 
 /// The name of a campaign on the left and its deadline on the right.
@@ -374,14 +373,13 @@ fn day(ui: &mut Ui, day: &Day, state: &Snapshot, thumbnails: &mut Thumbnails) ->
 }
 
 fn summary(period: Period, rewards: &[Reward]) -> (String, Color32) {
-    let claimed = rewards.iter().filter(|r| r.claimed).count();
-    let ready = rewards.iter().filter(|r| r.ready()).count();
-    match period {
-        _ if rewards.is_empty() => (String::new(), FAINT),
-        Period::Upcoming => (counted(rewards.len()), FAINT),
-        _ if ready > 0 => (format!("Можно забрать: {ready}"), GREEN),
-        _ if claimed == rewards.len() => ("Всё получено".into(), MUTED),
-        _ => (format!("Получено {claimed} из {}", rewards.len()), FAINT),
+    if period == Period::Past {
+        let ready = rewards.iter().filter(|r| r.ready()).count();
+        (format!("Можно забрать: {ready}"), GREEN)
+    } else if rewards.is_empty() {
+        (String::new(), FAINT)
+    } else {
+        (counted(rewards.len()), FAINT)
     }
 }
 
@@ -656,6 +654,56 @@ mod tests {
     }
 
     #[test]
+    fn past_days_disappear_after_the_last_available_claim() {
+        let missed = Reward {
+            current: 525,
+            required: 540,
+            ..Default::default()
+        };
+        let mut state = with_yesterday(vec![
+            missed.clone(),
+            Reward {
+                claim_id: Some("available".into()),
+                current: 60,
+                required: 60,
+                ..Default::default()
+            },
+        ]);
+        let past = state.other_days[0].clone();
+        state.other_days = vec![
+            Day {
+                campaign: "Missed".into(),
+                rewards: vec![missed],
+                ..past.clone()
+            },
+            Day {
+                campaign: "Received".into(),
+                period: Period::Received,
+                rewards: vec![Reward {
+                    claimed: true,
+                    ..Default::default()
+                }],
+                ..past.clone()
+            },
+            past,
+        ]
+        .into();
+        state.updated = Some(std::time::SystemTime::now());
+        let visible = |state: &Snapshot, label| !buttons(state, true, label).is_empty();
+        assert!(visible(&state, "Прошлые дни") && visible(&state, "Yesterday"));
+        assert!(!visible(&state, "Missed") && !visible(&state, "Received"));
+        assert!(visible(&state, "Забрать"));
+
+        std::sync::Arc::make_mut(&mut state.other_days)[2].rewards[1].claimed = true;
+        assert!(!visible(&state, "Прошлые дни") && !visible(&state, "Yesterday"));
+        assert!(!visible(&state, "Забрать всё"));
+        assert!(visible(
+            &state,
+            "Сейчас у этой игры нет наград за просмотр."
+        ));
+    }
+
+    #[test]
     fn unknown_past_days_can_be_checked_even_without_current_rewards() {
         let check = |state: &Snapshot| {
             assert!(buttons(state, false, "Забрать всё").is_empty());
@@ -664,12 +712,23 @@ mod tests {
             press(state, false, Some(found[0]))
         };
         let mut state = with_yesterday(vec![]);
+        assert!(buttons(&state, false, "Прошлые дни").is_empty());
+        assert!(buttons(&state, false, "Yesterday").is_empty());
         assert!(matches!(check(&state), Some(Command::ClaimAllDays)));
         state.claiming = true;
-        assert!(check(&state).is_none());
+        assert!(buttons(&state, false, "Проверить и забрать").is_empty());
+        assert_eq!(buttons(&state, false, "Забираю награды…").len(), 1);
         state.claiming = false;
         state.busy = true;
         assert!(check(&state).is_none());
+        let state = with_yesterday(vec![Reward {
+            current: 60,
+            required: 60,
+            needs_instance: true,
+            ..Default::default()
+        }]);
+        assert!(buttons(&state, true, "Yesterday").is_empty());
+        assert!(matches!(check(&state), Some(Command::ClaimAllDays)));
         let claimed = Reward {
             claimed: true,
             ..Default::default()
