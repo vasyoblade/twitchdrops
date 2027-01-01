@@ -1,6 +1,6 @@
 //! Twitch's persisted query identifiers are versioned by Twitch and can change.
 //! Source for operation names and identifiers: TwitchDropsMiner/constants.py.
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
@@ -77,23 +77,24 @@ pub fn category(input: &str) -> Result<String> {
     Ok(slug)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub struct Channel {
     pub id: String,
     pub login: String,
     pub viewers: u64,
 }
 
-fn make_channel(user: &Value, stream: &Value) -> Option<Channel> {
-    let login = user["login"].as_str()?.to_lowercase();
-    let id = user["id"].as_str()?;
-    if !stream.is_object()
-        || !(1..=25).contains(&login.len())
-        || !login
+pub fn valid_login(login: &str) -> bool {
+    (1..=25).contains(&login.len())
+        && login
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
-        || id.is_empty()
-    {
+}
+
+fn make_channel(user: &Value, stream: &Value) -> Option<Channel> {
+    let login = user["login"].as_str()?.to_ascii_lowercase();
+    let id = user["id"].as_str()?;
+    if !stream.is_object() || !valid_login(&login) || id.is_empty() {
         return None;
     }
     Some(Channel {
@@ -101,6 +102,17 @@ fn make_channel(user: &Value, stream: &Value) -> Option<Channel> {
         login,
         viewers: stream["viewersCount"].as_u64().unwrap_or(0),
     })
+}
+
+fn live_channel(user: &Value, login: &str, slug: &str) -> Option<Channel> {
+    let stream = &user["stream"];
+    let channel = make_channel(user, stream)?;
+    // A saved category can be out of date. Prefer the game of the live stream.
+    let game = stream
+        .get("game")
+        .filter(|game| game.is_object())
+        .unwrap_or(&user["broadcastSettings"]["game"]);
+    (channel.login.eq_ignore_ascii_case(login) && same_game(game, slug)).then_some(channel)
 }
 
 fn same_game(game: &Value, slug: &str) -> bool {
@@ -263,24 +275,20 @@ impl Api {
         let streams = data["game"]["streams"]["edges"]
             .as_array()
             .context("Twitch не нашёл категорию или изменил формат каталога")?;
+        let mut seen = HashSet::new();
         Ok(streams
             .iter()
             .filter_map(|edge| {
                 let node = &edge["node"];
                 make_channel(&node["broadcaster"], node)
             })
+            .filter(|channel| seen.insert(channel.login.clone()))
             .collect())
     }
 
     pub fn live(&mut self, login: &str, slug: &str) -> Result<Option<Channel>> {
         let data = self.gql(STREAM, json!({"channel":login}))?;
-        let user = &data["user"];
-        let stream = &user["stream"];
-        if !same_game(&user["broadcastSettings"]["game"], slug) && !same_game(&stream["game"], slug)
-        {
-            return Ok(None);
-        }
-        Ok(make_channel(user, stream))
+        Ok(live_channel(&data["user"], login, slug))
     }
 
     fn offers(&mut self, channel: &Channel) -> Result<Vec<Value>> {
@@ -519,6 +527,27 @@ mod tests {
         assert_eq!(campaigns[1]["timeBasedDrops"][0]["id"], "cached");
         assert_eq!(campaigns[1]["startAt"], rows[1]["startAt"]);
         assert_eq!(campaigns[2], rows[2]);
+    }
+
+    #[test]
+    fn live_selection_requires_the_exact_channel_stream_and_category() {
+        let mut user = json!({
+            "id": "1", "login":"Some_Streamer",
+            "broadcastSettings":{"game":{"slug":"rust"}},
+            "stream":{"viewersCount": 23, "game":{"slug":"dota-2"}}
+        });
+        assert!(live_channel(&user, "some_streamer", "rust").is_none());
+        assert!(live_channel(&user, "other", "dota-2").is_none());
+        assert_eq!(
+            live_channel(&user, "some_streamer", "dota-2")
+                .unwrap()
+                .viewers,
+            23
+        );
+        user["stream"]["game"] = Value::Null;
+        assert!(live_channel(&user, "some_streamer", "rust").is_some());
+        user["stream"] = Value::Null;
+        assert!(live_channel(&user, "some_streamer", "rust").is_none());
     }
 
     #[test]

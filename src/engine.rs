@@ -48,6 +48,9 @@ pub struct Snapshot {
     pub slug: String,
     pub category: String,
     pub channel: Option<String>,
+    /// Suggestions only. Always recheck live status and offers before watching.
+    pub channel_list: Option<std::result::Result<Arc<[Channel]>, String>>,
+    pub channel_list_updated: Option<Instant>,
     pub viewers: u64,
     pub status: String,
     pub error: Option<String>,
@@ -228,12 +231,47 @@ impl Snapshot {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub enum ChannelChoice {
+    #[default]
+    Auto,
+    Pool(Vec<String>),
+    Manual(String),
+}
+
+impl ChannelChoice {
+    fn allows(&self, login: &str) -> bool {
+        match self {
+            Self::Auto => true,
+            Self::Pool(names) => names.iter().any(|name| name == login),
+            Self::Manual(name) => name == login,
+        }
+    }
+}
+
 pub enum Command {
     Login,
     Logout,
     Restore,
     LoadGames,
-    Start { category: String, claim: bool },
+    Start {
+        category: String,
+        claim: bool,
+    },
+    StartWithChannels {
+        category: String,
+        claim: bool,
+        choice: ChannelChoice,
+    },
+    SetChannels {
+        slug: String,
+        choice: ChannelChoice,
+    },
+    NextChannel {
+        slug: String,
+        current: String,
+    },
+    LoadChannels(String),
     AutoClaim(bool),
     Refresh,
     Preview(String),
@@ -252,13 +290,19 @@ impl Command {
         self.is_claim()
             || matches!(
                 self,
-                Self::AutoClaim(_) | Self::Refresh | Self::Preview(_) | Self::LoadGames
+                Self::AutoClaim(_)
+                    | Self::Refresh
+                    | Self::Preview(_)
+                    | Self::LoadGames
+                    | Self::SetChannels { .. }
+                    | Self::NextChannel { .. }
+                    | Self::LoadChannels(_)
             )
     }
 }
 
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     fs::File,
     sync::{
         Arc, Mutex,
@@ -501,6 +545,45 @@ fn worker(
                         wait = job.check_now(&mut state);
                     }
                 }
+                Command::SetChannels { slug, choice } => {
+                    wait = wait.saturating_sub(waiting_since.elapsed());
+                    if let Mode::Watch(job) = &mut mode
+                        && job.slug == slug
+                        && job.set_channels(choice, &mut state)
+                    {
+                        wait = Duration::ZERO;
+                    }
+                }
+                Command::NextChannel { slug, current } => {
+                    if let Mode::Watch(job) = &mut mode
+                        && job.slug == slug
+                        && state.channel.as_ref() == Some(&current)
+                        && !cancel.load(Ordering::Acquire)
+                    {
+                        state.status = "Ищу другой эфир…".into();
+                        publish(&mut state, &shared, &api);
+                        // A failed search must not interrupt a working playlist.
+                        state.status = match job.find(&mut api, &mut state, cancel) {
+                            Ok(true) => "Канал изменён.".into(),
+                            Ok(false) => "Других подходящих эфиров пока нет.".into(),
+                            Err(_) => "Сменить канал не удалось. Продолжаю на текущем.".into(),
+                        };
+                    }
+                    wait = wait.saturating_sub(waiting_since.elapsed());
+                }
+                Command::LoadChannels(slug) => {
+                    if let Mode::Watch(job) = &mode
+                        && job.slug == slug
+                        && !cancel.load(Ordering::Acquire)
+                    {
+                        state.channel_list = None;
+                        publish(&mut state, &shared, &api);
+                        state.channel_list =
+                            Some(job.directory(&mut api).map_err(|e| e.to_string()));
+                        state.channel_list_updated = Some(Instant::now());
+                    }
+                    wait = wait.saturating_sub(waiting_since.elapsed());
+                }
                 Command::LoadGames => {
                     state.games = None;
                     state.games_limited = false;
@@ -601,11 +684,19 @@ fn worker(
                         }
                     }
                 }
-                Command::Start { category, claim } => {
+                Command::Start {
+                    ref category,
+                    claim,
+                }
+                | Command::StartWithChannels {
+                    ref category,
+                    claim,
+                    ..
+                } => {
                     if api.account.is_none() {
                         state.error = Some("Сначала войдите в Twitch".into());
                     } else {
-                        match twitch::category(&category) {
+                        match twitch::category(category) {
                             Err(err) => state.error = Some(err.to_string()),
                             Ok(slug) => {
                                 api.bytes = 0;
@@ -613,13 +704,17 @@ fn worker(
                                     games: state.games.take(),
                                     games_limited: state.games_limited,
                                     slug: slug.clone(),
-                                    category,
+                                    category: category.clone(),
                                     running: true,
                                     next_check: Some(SystemTime::now()),
                                     status: "Ищу кампании и проверяю инвентарь…".into(),
                                     ..Default::default()
                                 };
-                                mode = Mode::Watch(Box::new(Job::new(slug, claim)));
+                                let mut job = Job::new(slug, claim);
+                                if let Command::StartWithChannels { choice, .. } = cmd {
+                                    job.choice = choice;
+                                }
+                                mode = Mode::Watch(Box::new(job));
                                 wait = Duration::ZERO;
                             }
                         }
@@ -765,7 +860,7 @@ struct Job {
     details: Vec<serde_json::Value>,
     limited_catalogue: bool,
     stream: Option<Playlist>,
-    candidates: VecDeque<Channel>,
+    choice: ChannelChoice,
     cooldown: HashMap<String, Instant>,
     last_change: Instant,
     allowed_offset: usize,
@@ -781,7 +876,7 @@ impl Job {
             details: Vec::new(),
             limited_catalogue: false,
             stream: None,
-            candidates: VecDeque::new(),
+            choice: ChannelChoice::Auto,
             cooldown: HashMap::new(),
             last_change: Instant::now(),
             allowed_offset: 0,
@@ -802,6 +897,25 @@ impl Job {
         }
         state.viewers = 0;
         self.stream = None;
+    }
+
+    fn set_channels(&mut self, choice: ChannelChoice, state: &mut Snapshot) -> bool {
+        if self.choice == choice {
+            return false;
+        }
+        self.choice = choice;
+        self.allowed_offset = 0;
+        if state
+            .channel
+            .as_deref()
+            .is_some_and(|name| self.choice.allows(name))
+        {
+            return false;
+        }
+        self.disconnect(state);
+        // An explicit selection can include a recently disconnected streamer.
+        self.cooldown.clear();
+        self.campaigns.iter().any(|campaign| campaign.active)
     }
 
     fn schedule(&mut self, state: &mut Snapshot, now: SystemTime) {
@@ -841,7 +955,6 @@ impl Job {
         state.channel = None;
         state.viewers = 0;
         self.stream = None;
-        self.candidates.clear();
         self.cooldown.clear();
         self.allowed_offset = 0;
 
@@ -953,55 +1066,86 @@ impl Job {
         })
     }
 
+    fn directory(&self, api: &mut Api) -> Result<Arc<[Channel]>> {
+        let mut list = api.directory(self.directory_slug())?;
+        let active = self.campaigns.iter().any(|c| c.active);
+        list.retain(|c| c.id != api.user_id && (!active || self.accepts(&c.login)));
+        Ok(list.into())
+    }
+
+    /// Never leave a manually selected pool, even when all its streams are offline.
+    /// Rotate through long Twitch allowlists over several scheduled checks.
+    fn batch(&mut self, directory: &[Channel], current: Option<&str>) -> Vec<String> {
+        const LIMIT: usize = 6;
+        let mut names: Vec<_> = match &self.choice {
+            ChannelChoice::Manual(name) => vec![name],
+            ChannelChoice::Pool(names) => names.iter().collect(),
+            ChannelChoice::Auto => directory
+                .iter()
+                .map(|channel| &channel.login)
+                .chain(
+                    self.campaigns
+                        .iter()
+                        .filter(|c| c.active)
+                        .flat_map(|c| &c.channels),
+                )
+                .collect(),
+        };
+        let mut seen = HashSet::new();
+        names.retain(|name| {
+            Some(name.as_str()) != current
+                && twitch::valid_login(name)
+                && seen.insert(*name)
+                && !self.cooldown.contains_key(*name)
+                && self.accepts(name)
+        });
+        if names.len() > LIMIT {
+            let start = self.allowed_offset % names.len();
+            names.rotate_left(start);
+            self.allowed_offset = (start + LIMIT) % names.len();
+        }
+        names.into_iter().take(LIMIT).cloned().collect()
+    }
+
     fn find(&mut self, api: &mut Api, state: &mut Snapshot, cancel: &AtomicBool) -> Result<bool> {
         self.cooldown.retain(|_, t| *t > Instant::now());
-        if self.candidates.is_empty() {
-            let list = api.directory(self.directory_slug())?;
-            self.candidates = list
-                .into_iter()
-                .filter(|c| self.accepts(&c.login))
-                .collect();
+        if self.choice == ChannelChoice::Auto {
+            state.channel_list = Some(Ok(self.directory(api)?));
+            state.channel_list_updated = Some(Instant::now());
         }
-        // Some campaigns admit only selected streamers outside the first directory page.
-        if self.candidates.is_empty() {
-            let allowed: Vec<_> = self
-                .campaigns
-                .iter()
-                .filter(|c| c.active)
-                .flat_map(|c| &c.channels)
-                .collect();
-            for _ in 0..allowed.len().min(5) {
-                let name = allowed[self.allowed_offset % allowed.len()];
-                self.allowed_offset += 1;
-                if !self.cooldown.contains_key(name)
-                    && !cancel.load(Ordering::Acquire)
-                    && let Some(channel) = api.live(name, self.directory_slug())?
-                {
-                    self.candidates.push_back(channel);
-                }
-            }
-        }
-        for _ in 0..6 {
-            let Some(channel) = self.candidates.pop_front() else {
-                break;
+        let directory = state
+            .channel_list
+            .as_ref()
+            .and_then(|list| list.as_deref().ok());
+        let mut failure = None;
+        for login in self.batch(directory.unwrap_or_default(), state.channel.as_deref()) {
+            ensure!(!cancel.load(Ordering::Acquire), "Остановлено");
+            let Some(channel) = api.live(&login, self.directory_slug())? else {
+                continue;
             };
-            if self.cooldown.contains_key(&channel.login)
-                || !self.accepts(&channel.login)
-                || api.user_id == channel.id
-            {
+            ensure!(!cancel.load(Ordering::Acquire), "Остановлено");
+            if api.user_id == channel.id || !api.eligible(&channel, &self.campaigns)? {
                 continue;
             }
             ensure!(!cancel.load(Ordering::Acquire), "Остановлено");
-            if !api.eligible(&channel, &self.campaigns)? {
-                continue;
-            }
+            let stream = match api.open(&channel.login) {
+                Ok(stream) => stream,
+                Err(err) => {
+                    self.cooldown
+                        .insert(login, Instant::now() + Duration::from_secs(180));
+                    failure = Some(err);
+                    continue;
+                }
+            };
+            self.disconnect(state);
             state.channel = Some(channel.login.clone());
             state.viewers = channel.viewers;
-            self.stream = Some(api.open(&channel.login)?);
+            self.stream = Some(stream);
+            self.allowed_offset = 0;
             self.last_change = Instant::now();
             return Ok(true);
         }
-        Ok(false)
+        failure.map_or(Ok(false), Err)
     }
 
     fn tick(
@@ -1034,14 +1178,23 @@ impl Job {
             }
             if !suitable {
                 self.disconnect(state);
-                self.candidates.clear();
             }
         }
         if self.stream.is_none() {
             state.status = "Ищу подходящий канал…".into();
             publish(state, shared, api);
             if !self.find(api, state, cancel)? {
-                state.status = "Нет подходящего эфира. Проверю ещё раз через минуту.".into();
+                state.status = match &self.choice {
+                    ChannelChoice::Auto => {
+                        "Нет подходящего эфира. Проверю ещё раз через минуту.".into()
+                    }
+                    ChannelChoice::Pool(_) => {
+                        "В пуле нет подходящих эфиров. Проверю через минуту.".into()
+                    }
+                    ChannelChoice::Manual(name) => {
+                        format!("Жду эфир {name} с Drops по этой игре. Проверю через минуту.")
+                    }
+                };
                 return Ok(Some(Duration::from_secs(60)));
             }
         }
@@ -1049,7 +1202,11 @@ impl Job {
         if let Some(playlist) = &mut self.stream {
             playlist.poll(&api.http, &mut api.bytes)?;
         }
-        state.status = if self.last_change.elapsed() > Duration::from_secs(300) {
+        state.status = if self.last_change.elapsed() > Duration::from_secs(300)
+            && matches!(self.choice, ChannelChoice::Manual(_))
+        {
+            "Прогресс не меняется. Если так продолжится, переподключусь."
+        } else if self.last_change.elapsed() > Duration::from_secs(300) {
             "Прогресс не меняется. Если так продолжится, сменю канал."
         } else {
             "Прогресс обновляется по данным Twitch."
@@ -1072,6 +1229,55 @@ mod tests {
             claim_id: Some(id.into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn channel_candidates_respect_choice_access_cooldown_and_current_stream() {
+        let mut job = Job::new("rust".into(), false);
+        let mut state = Snapshot {
+            channel: Some("live".into()),
+            viewers: 12,
+            ..Default::default()
+        };
+        job.campaigns.push(Campaign {
+            id: "id".into(),
+            name: "Rust".into(),
+            game: "Rust".into(),
+            slug: "rust".into(),
+            active: true,
+            channels: vec!["live".into(), "two".into(), "three".into()],
+            rewards: vec![],
+        });
+        let channels = [Channel {
+            login: "live".into(),
+            ..Default::default()
+        }];
+        assert_eq!(job.batch(&channels, None), ["live", "two", "three"]);
+        let pool = ChannelChoice::Pool(vec![
+            "two".into(),
+            "live".into(),
+            "banned".into(),
+            "two".into(),
+        ]);
+        assert!(!job.set_channels(pool, &mut state));
+        assert_eq!(job.batch(&channels, state.channel.as_deref()), ["two"]);
+        job.cooldown.insert("two".into(), Instant::now() + POLL);
+        assert!(job.batch(&channels, state.channel.as_deref()).is_empty());
+        assert!(job.set_channels(ChannelChoice::Manual("two".into()), &mut state));
+        assert!(state.channel.is_none() && state.viewers == 0);
+        assert_eq!(job.batch(&channels, None), ["two"]);
+        job.set_channels(ChannelChoice::Manual("banned".into()), &mut state);
+        assert!(job.batch(&channels, None).is_empty());
+        job.campaigns[0].channels.clear();
+        job.set_channels(
+            ChannelChoice::Pool((1..=10).map(|i| format!("channel{i}")).collect()),
+            &mut state,
+        );
+        assert_eq!(job.batch(&channels, None).len(), 6);
+        assert_eq!(job.batch(&channels, None)[0], "channel7");
+        job.campaigns[0].active = false;
+        assert!(!job.set_channels(ChannelChoice::Auto, &mut state));
+        assert!(job.batch(&channels, None).is_empty());
     }
 
     #[test]
