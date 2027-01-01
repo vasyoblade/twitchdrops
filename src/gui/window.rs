@@ -11,6 +11,12 @@ use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use super::{MUTED, RAISED, WHITE};
 
+/// A new window has this size unless the screen has less room for it.
+const SIZE: Vec2 = vec2(960., 730.);
+/// Enough for the page with the sign-in code, and all that the taskbar leaves
+/// of a 1920×1080 screen at 200 %.
+pub(super) const MIN_SIZE: Vec2 = vec2(780., 492.);
+
 // Windows has no frame to put its buttons in, so they are part of the page.
 const DRAWN: bool = cfg!(windows);
 const CAPTION: Vec2 = vec2(46., 40.);
@@ -23,6 +29,7 @@ fn buttons_id() -> Id {
 }
 
 pub(super) fn viewport(builder: ViewportBuilder) -> ViewportBuilder {
+    let builder = builder.with_inner_size(SIZE).with_min_inner_size(MIN_SIZE);
     if cfg!(target_os = "macos") {
         builder
             .with_fullsize_content_view(true)
@@ -202,6 +209,111 @@ fn edge(area: Rect, at: eframe::egui::Pos2) -> Option<ResizeDirection> {
     })
 }
 
+/// The size of a new window when the taskbar or the Dock leaves this much space.
+#[cfg(any(target_os = "macos", windows))]
+fn fit(free: Vec2) -> Vec2 {
+    const MARGIN: f32 = 16.;
+    SIZE.min(free - Vec2::splat(2. * MARGIN)).max(MIN_SIZE)
+}
+
+#[cfg(target_os = "macos")]
+fn native(cc: &CreationContext<'_>) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+    let RawWindowHandle::AppKit(handle) = cc.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    // SAFETY: eframe owns this view and creates the app on the main thread.
+    let view = unsafe { handle.ns_view.cast::<objc2_app_kit::NSView>().as_ref() };
+    view.window()
+}
+
+#[cfg(windows)]
+fn native(cc: &CreationContext<'_>) -> Option<*mut std::ffi::c_void> {
+    let RawWindowHandle::Win32(handle) = cc.window_handle().ok()?.as_raw() else {
+        return None;
+    };
+    Some(handle.hwnd.get() as *mut _)
+}
+
+/// Fit the new window into its screen. It is still hidden at this point.
+#[cfg(target_os = "macos")]
+pub(super) fn place(cc: &CreationContext<'_>) {
+    let Some(window) = native(cc) else {
+        return;
+    };
+    let Some(screen) = window.screen() else {
+        return;
+    };
+    let mut size = screen.visibleFrame().size;
+    let fitted = fit(vec2(size.width as f32, size.height as f32));
+    (size.width, size.height) = (fitted.x.into(), fitted.y.into());
+    window.setContentSize(size);
+    window.center();
+}
+
+/// Fit the new window into its screen. It is still hidden at this point.
+/// Windows would place it without regard to its size and the taskbar.
+#[cfg(windows)]
+pub(super) fn place(cc: &CreationContext<'_>) {
+    use std::{ffi::c_void, ptr};
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct MonitorInfo {
+        size: u32,
+        screen: [i32; 4],
+        free: [i32; 4],
+        flags: u32,
+    }
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn MonitorFromWindow(window: *mut c_void, fallback: u32) -> *mut c_void;
+        fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MonitorInfo) -> i32;
+        fn SetWindowPos(
+            window: *mut c_void,
+            after: *mut c_void,
+            x: i32,
+            y: i32,
+            width: i32,
+            height: i32,
+            flags: u32,
+        ) -> i32;
+    }
+    const NEAREST: u32 = 2;
+    const SAME_ORDER: u32 = 4;
+    const INACTIVE: u32 = 16;
+
+    let Some(window) = native(cc) else {
+        return;
+    };
+    let mut info = MonitorInfo {
+        size: size_of::<MonitorInfo>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: the window belongs to this thread, and the structure has the
+    // layout and the size that Windows expects.
+    if unsafe { GetMonitorInfoW(MonitorFromWindow(window, NEAREST), &mut info) } == 0 {
+        return;
+    }
+    let [left, top, right, bottom] = info.free;
+    let free = vec2((right - left) as f32, (bottom - top) as f32);
+    let scale = cc.egui_ctx.pixels_per_point();
+    let size = fit(free / scale) * scale;
+    // The top left corner stays visible even if the smallest size does not fit.
+    let gap = ((free - size) / 2.).max(Vec2::ZERO);
+    // SAFETY: as above. This only moves and resizes the window.
+    unsafe {
+        SetWindowPos(
+            window,
+            ptr::null_mut(),
+            left + gap.x as i32,
+            top + gap.y as i32,
+            size.x as i32,
+            size.y as i32,
+            SAME_ORDER | INACTIVE,
+        );
+    }
+}
+
 /// An empty compact toolbar. It makes AppKit itself lay out the window buttons
 /// in a taller strip, so they stay in place while resizing.
 #[cfg(target_os = "macos")]
@@ -213,15 +325,8 @@ pub(super) struct Toolbar {
 #[cfg(target_os = "macos")]
 impl Toolbar {
     pub fn attach(cc: &CreationContext<'_>) -> Option<Self> {
-        use objc2_app_kit::{
-            NSTitlebarSeparatorStyle, NSView, NSWindowButton, NSWindowToolbarStyle,
-        };
-        let RawWindowHandle::AppKit(handle) = cc.window_handle().ok()?.as_raw() else {
-            return None;
-        };
-        // SAFETY: eframe owns this view and creates the app on the main thread.
-        let view = unsafe { handle.ns_view.cast::<NSView>().as_ref() };
-        let window = view.window()?;
+        use objc2_app_kit::{NSTitlebarSeparatorStyle, NSWindowButton, NSWindowToolbarStyle};
+        let window = native(cc)?;
         let toolbar = objc2::available!(macos = 11.0).then(|| {
             window.setToolbarStyle(NSWindowToolbarStyle::UnifiedCompact);
             window.setTitlebarSeparatorStyle(NSTitlebarSeparatorStyle::None);
@@ -280,13 +385,9 @@ pub(super) fn shadow(cc: &CreationContext<'_>) {
     const WINDOW_CORNER_PREFERENCE: u32 = 33;
     static ROUND: u32 = 2;
 
-    let Ok(handle) = cc.window_handle() else {
+    let Some(window) = native(cc) else {
         return;
     };
-    let RawWindowHandle::Win32(handle) = handle.as_raw() else {
-        return;
-    };
-    let window = handle.hwnd.get() as *mut c_void;
     // SAFETY: the window outlives both calls and they only read the pointed-to
     // values. Windows 10 rejects the corner preference, which is harmless.
     unsafe {
@@ -304,6 +405,23 @@ pub(super) fn shadow(cc: &CreationContext<'_>) {
 mod tests {
     use super::*;
     use eframe::egui::{Pos2, pos2};
+
+    #[test]
+    #[cfg(any(target_os = "macos", windows))]
+    fn a_new_window_fits_next_to_the_taskbar() {
+        // The space above a taskbar 48 points high, depending on the scale of the screen.
+        for (screen, scale, expected) in [
+            (vec2(1920., 1080.), 1., SIZE),
+            (vec2(1366., 768.), 1., vec2(960., 688.)),
+            (vec2(1920., 1080.), 1.5, vec2(960., 640.)),
+            (vec2(1920., 1080.), 2., vec2(928., 492.)),
+        ] {
+            let free = screen / scale - vec2(0., 48.);
+            let size = fit(free);
+            assert_eq!(size, expected, "{screen:?} at {scale}");
+            assert!(size.x <= free.x && size.y <= free.y);
+        }
+    }
 
     #[test]
     fn edges_resize_in_the_direction_of_the_pointer() {

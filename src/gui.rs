@@ -59,12 +59,7 @@ pub fn run(
 ) -> anyhow::Result<()> {
     let icon = Arc::new(eframe::icon_data::from_png_bytes(ICON_PNG)?);
     let options = eframe::NativeOptions {
-        viewport: window::viewport(
-            egui::ViewportBuilder::default()
-                .with_icon(icon.clone())
-                .with_inner_size([960., 730.])
-                .with_min_inner_size([780., 600.]),
-        ),
+        viewport: window::viewport(egui::ViewportBuilder::default().with_icon(icon.clone())),
         ..Default::default()
     };
     eframe::run_native(
@@ -75,6 +70,8 @@ pub fn run(
             // The page is always dark, so the window around it should be too.
             let theme = egui::ViewportCommand::SetTheme(egui::SystemTheme::Dark);
             cc.egui_ctx.send_viewport_cmd(theme);
+            #[cfg(any(target_os = "macos", windows))]
+            window::place(cc);
             #[cfg(windows)]
             window::shadow(cc);
             let path = category_path.with_file_name("interface.json");
@@ -735,7 +732,7 @@ mod tests {
 
     #[test]
     fn a_game_can_be_started_switched_and_stopped_at_minimum_window_size() {
-        let mut probe = Probe::new(780., 600.);
+        let mut probe = Probe::new(window::MIN_SIZE.x, window::MIN_SIZE.y);
         let mut view = view(&probe);
         let probe = &mut probe;
         view.category.text = "Escape from Tarkov".into();
@@ -819,6 +816,38 @@ mod tests {
         press(&mut view, &state);
         assert!(view.games.get("rust").is_none() && view.games.get("overwatch-2").is_some());
         assert!(view.active.is_none() && view.category.text.is_empty());
+    }
+
+    #[test]
+    fn sign_in_never_runs_into_the_version_at_minimum_window_size() {
+        let mut probe = Probe::new(window::MIN_SIZE.x, window::MIN_SIZE.y);
+        let mut view = view(&probe);
+        let code = Snapshot {
+            busy: true,
+            device_code: Some("KXTRWQPL".into()),
+            ..Default::default()
+        };
+        let output = probe.frame(vec![], |ctx| _ = view.show(ctx, &code));
+        let last = "Подтверждайте только код, который запросили сами.";
+        let whole = output.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == last)
+                && s.clip_rect.contains_rect(s.shape.visual_bounding_rect())
+        });
+        assert!(whole, "The page with the code is cut off");
+
+        // A long error pushes the page down, but not over the version.
+        let failed = Snapshot {
+            can_restore: true,
+            error: Some("Нет ответа от Twitch. ".repeat(12)),
+            ..Default::default()
+        };
+        let output = probe.frame(vec![], |ctx| _ = view.show(ctx, &failed));
+        let version = labels(&output, &format!("Drops {VERSION}"))[0];
+        let over = output.shapes.iter().filter(|s| {
+            let shown = s.shape.visual_bounding_rect().intersect(s.clip_rect);
+            matches!(s.shape, egui::Shape::Text(_)) && shown.intersects(version)
+        });
+        assert_eq!(over.count(), 1);
     }
 
     #[test]

@@ -2,8 +2,8 @@
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
-    Align2, FontId, OpenUrl, Rect, Sense, Spinner, Stroke, StrokeKind, Ui, UiBuilder, WidgetInfo,
-    WidgetType, pos2, vec2,
+    Align2, FontId, OpenUrl, Rect, ScrollArea, Sense, Spinner, Stroke, StrokeKind, Ui, UiBuilder,
+    WidgetInfo, WidgetType, pos2, vec2,
 };
 
 use super::{
@@ -40,15 +40,25 @@ impl View {
             FontId::proportional(13.),
             FAINT,
         );
-        let column = Rect::from_center_size(body.center(), vec2(WIDTH, body.height()));
-        ui.scope_builder(UiBuilder::new().id_salt("login").max_rect(column), |ui| {
-            middle(ui, |ui| {
-                if let Some(error) = &state.error {
-                    super::alert(ui, error);
-                    ui.add_space(12.);
-                }
-                ui.vertical_centered(|ui| self.sign_in(ui, state)).inner
-            })
+        ui.scope_builder(UiBuilder::new().id_salt("login").max_rect(body), |ui| {
+            // A long error does not fit above the footer of a low window.
+            let scroll = ScrollArea::vertical().auto_shrink([false, false]);
+            let content = scroll.show(ui, |ui| {
+                let area = ui.max_rect();
+                let column = Rect::from_center_size(area.center(), vec2(WIDTH, area.height()));
+                let column = UiBuilder::new().max_rect(column);
+                ui.scope_builder(column, |ui| {
+                    middle(ui, |ui| {
+                        if let Some(error) = &state.error {
+                            super::alert(ui, error);
+                            ui.add_space(12.);
+                        }
+                        ui.vertical_centered(|ui| self.sign_in(ui, state)).inner
+                    })
+                })
+                .inner
+            });
+            content.inner
         })
         .inner
     }

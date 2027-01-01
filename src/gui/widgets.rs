@@ -254,7 +254,11 @@ pub(super) fn glow(ui: &Ui, center: Pos2, radius: f32, color: Color32) {
             );
         }
     }
-    ui.painter().add(mesh);
+    // On a low window it reaches above the scrolled page, which would cut it off.
+    let mut painter = ui.painter().clone();
+    let top = ui.ctx().content_rect().top();
+    painter.set_clip_rect(painter.clip_rect().with_min_y(top));
+    painter.add(mesh);
 }
 
 /// Box art, or the first letter of the game until the art is there.
