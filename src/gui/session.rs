@@ -116,7 +116,7 @@ impl View {
             ui.add_space(4.);
         }
         self.now(ui, state);
-        let channel_action = self.channels.show(ui.ctx(), state);
+        let channel_action = self.channels.show(ui.ctx(), state, &mut self.thumbnails);
         let action = if state.updated.is_some() {
             self.checks(ui, state)
         } else {
@@ -190,14 +190,25 @@ impl View {
             "Жду награды"
         });
         let icon = if state.channel.is_some() { 20. } else { 0. };
+        let name_start = if state.channel.is_some() {
+            let avatar = Rect::from_min_size(pos2(left, top - 1.), Vec2::splat(28.));
+            let url = state
+                .avatar_url
+                .as_deref()
+                .or_else(|| self.channels.profile.url(state));
+            self.thumbnails.avatar(ui, avatar, url);
+            avatar.right() + 8.
+        } else {
+            left
+        };
         let heading = line(
             ui,
             heading,
             heading_font(21.),
             WHITE,
-            name_end - left - taken - icon,
+            name_end - name_start - taken - icon,
         );
-        let spot = Rect::from_min_size(pos2(left, top), heading.size() + vec2(icon, 0.));
+        let spot = Rect::from_min_size(pos2(name_start, top), heading.size() + vec2(icon, 0.));
         if let Some(login) = &state.channel {
             let link = ui
                 .interact(spot.expand(3.), ui.id().with("channel"), Sense::click())
@@ -210,7 +221,10 @@ impl View {
             };
             let at = pos2(spot.right() - 7., spot.center().y + 1.);
             Icon::External.paint(ui.painter(), at, 13., color);
-            if link.on_hover_text("Открыть канал на Twitch").clicked() {
+            if link
+                .on_hover_text(format!("Открыть {login} на Twitch"))
+                .clicked()
+            {
                 let url = format!("https://www.twitch.tv/{login}");
                 ui.ctx().open_url(OpenUrl::new_tab(url));
             }

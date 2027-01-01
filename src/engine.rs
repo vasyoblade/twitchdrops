@@ -48,6 +48,7 @@ pub struct Snapshot {
     pub slug: String,
     pub category: String,
     pub channel: Option<String>,
+    pub avatar_url: Option<String>,
     /// Suggestions only. Always recheck live status and offers before watching.
     pub channel_list: Option<std::result::Result<Arc<[Channel]>, String>>,
     pub channel_list_updated: Option<Instant>,
@@ -526,6 +527,7 @@ fn worker(
                 state.error = None;
                 state.device_code = None;
                 state.channel = None;
+                state.avatar_url = None;
                 state.viewers = 0;
             }
             match cmd {
@@ -895,6 +897,7 @@ impl Job {
             self.cooldown
                 .insert(channel, Instant::now() + Duration::from_secs(180));
         }
+        state.avatar_url = None;
         state.viewers = 0;
         self.stream = None;
     }
@@ -953,6 +956,7 @@ impl Job {
         // A completed day isn't a failing channel. Allow the next day to
         // pick the same streamer again, with freshly checked eligibility.
         state.channel = None;
+        state.avatar_url = None;
         state.viewers = 0;
         self.stream = None;
         self.cooldown.clear();
@@ -1137,7 +1141,15 @@ impl Job {
                     continue;
                 }
             };
+            let avatar = channel.avatar_url.or_else(|| {
+                directory?
+                    .iter()
+                    .find(|entry| entry.id == channel.id)?
+                    .avatar_url
+                    .clone()
+            });
             self.disconnect(state);
+            state.avatar_url = avatar;
             state.channel = Some(channel.login.clone());
             state.viewers = channel.viewers;
             self.stream = Some(stream);
@@ -1175,6 +1187,9 @@ impl Job {
             {
                 suitable = api.eligible(&c, &self.campaigns)?;
                 state.viewers = c.viewers;
+                if c.avatar_url.is_some() {
+                    state.avatar_url = c.avatar_url;
+                }
             }
             if !suitable {
                 self.disconnect(state);

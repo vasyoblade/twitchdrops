@@ -205,6 +205,7 @@ impl eframe::App for App {
         }
         self.view.thumbnails.poll(ctx, &self.search.http);
         self.view.category.poll(ctx, &self.search);
+        self.view.channels.poll(ctx, &self.search, &snapshot);
         self.view.games.poll(ctx, &self.search);
         ctx.request_repaint_after(Duration::from_millis(500));
     }
