@@ -142,6 +142,20 @@ impl View {
             row(ui, Icon::Power, name, caption, 36., |ui, rect| {
                 widgets::switch(ui, rect, &mut self.autostart, name)
             });
+            rule(ui);
+            let name = "Работать после закрытия окна";
+            #[cfg(target_os = "macos")]
+            let hint = "Открыть Drops или завершить работу можно из строки меню";
+            #[cfg(windows)]
+            let hint = "Открыть Drops или завершить работу можно из меню значка в трее";
+            let caption = if self.save_failed {
+                (NOT_SAVED, CORAL)
+            } else {
+                (hint, MUTED)
+            };
+            row(ui, Icon::Tray, name, caption, 36., |ui, rect| {
+                widgets::switch(ui, rect, &mut self.close_to_tray, name)
+            });
         });
 
         group(ui, "О приложении", |ui| {

@@ -67,7 +67,7 @@ pub fn run(
     initial_category: Option<String>,
     auto_claim: bool,
     category_path: PathBuf,
-    #[cfg(any(target_os = "macos", windows))] _background: bool,
+    #[cfg(any(target_os = "macos", windows))] background: bool,
 ) -> anyhow::Result<()> {
     let icon = Arc::new(eframe::icon_data::from_png_bytes(ICON_PNG)?);
     let options = eframe::NativeOptions {
@@ -104,6 +104,8 @@ pub fn run(
             view.claim |= auto_claim;
             Ok(Box::new(App {
                 #[cfg(any(target_os = "macos", windows))]
+                background,
+                #[cfg(any(target_os = "macos", windows))]
                 _indicator: indicator::attach(cc, &engine, view.notifications.enabled.clone()),
                 engine,
                 search,
@@ -130,6 +132,8 @@ fn load<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
 struct Saved {
     #[cfg(any(target_os = "macos", windows))]
     notifications: bool,
+    #[cfg(any(target_os = "macos", windows))]
+    close_to_tray: bool,
     auto_claim: bool,
     sidebar: bool,
     games: Vec<games::Entry>,
@@ -140,6 +144,8 @@ impl Default for Saved {
         Self {
             #[cfg(any(target_os = "macos", windows))]
             notifications: false,
+            #[cfg(any(target_os = "macos", windows))]
+            close_to_tray: false,
             auto_claim: false,
             sidebar: true,
             games: Vec::new(),
@@ -149,6 +155,8 @@ impl Default for Saved {
 
 struct App {
     engine: Engine,
+    #[cfg(any(target_os = "macos", windows))]
+    background: bool,
     #[cfg(any(target_os = "macos", windows))]
     _indicator: indicator::Registration,
     search: Search,
@@ -179,6 +187,14 @@ impl App {
         }
         self.engine.send(command);
     }
+}
+
+// Let eframe show the first frame and the worker restore the saved login.
+// A failed sign-in consumes the launch request too, so a later manual login
+// can never make the window disappear unexpectedly.
+#[cfg(any(target_os = "macos", windows))]
+fn take_background(pending: &mut bool, frame: u64, state: &Snapshot) -> bool {
+    frame > 0 && !state.busy && std::mem::take(pending) && state.account.is_some()
 }
 
 impl eframe::App for App {
@@ -219,7 +235,17 @@ impl eframe::App for App {
             self.saved = saved;
         }
         #[cfg(any(target_os = "macos", windows))]
-        self.view.updater.show(ctx);
+        {
+            self.view.updater.show(ctx);
+            let background =
+                take_background(&mut self.background, ctx.cumulative_frame_nr(), &snapshot);
+            indicator::handle_window(
+                ctx,
+                self.view.close_to_tray,
+                background,
+                self.view.updater.restarting(),
+            );
+        }
         if let Some(command) = action {
             self.send(command, snapshot.running);
             ctx.request_repaint();
@@ -370,6 +396,8 @@ struct View {
     #[cfg(any(target_os = "macos", windows))]
     autostart: bool,
     #[cfg(any(target_os = "macos", windows))]
+    close_to_tray: bool,
+    #[cfg(any(target_os = "macos", windows))]
     startup_error: Option<String>,
 }
 
@@ -406,6 +434,8 @@ impl View {
             #[cfg(any(target_os = "macos", windows))]
             autostart: false,
             #[cfg(any(target_os = "macos", windows))]
+            close_to_tray: false,
+            #[cfg(any(target_os = "macos", windows))]
             startup_error: None,
         }
     }
@@ -415,7 +445,10 @@ impl View {
         let saved = saved.unwrap_or_default();
         self.claim = saved.auto_claim;
         #[cfg(any(target_os = "macos", windows))]
-        self.notifications.set(saved.notifications);
+        {
+            self.notifications.set(saved.notifications);
+            self.close_to_tray = saved.close_to_tray;
+        }
         self.sidebar = saved.sidebar;
         self.games = Games::restore(saved.games);
         // Older versions remembered only the last game.
@@ -429,6 +462,8 @@ impl View {
             auto_claim: self.claim,
             #[cfg(any(target_os = "macos", windows))]
             notifications: self.notifications.is_enabled(),
+            #[cfg(any(target_os = "macos", windows))]
+            close_to_tray: self.close_to_tray,
             sidebar: self.sidebar,
             games: self.games.list.clone(),
         }
@@ -919,6 +954,54 @@ mod tests {
             assert!(click(&mut probe, &mut view, &signed_in(), label).is_none());
             assert_eq!((view.claim, view.keep_awake), (claim, awake), "{label}");
         }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn hidden_launch_is_consumed_once_after_restoring_login() {
+        let mut pending = true;
+        assert!(!take_background(&mut pending, 0, &signed_in()));
+        assert!(!take_background(
+            &mut pending,
+            1,
+            &Snapshot {
+                busy: true,
+                ..Default::default()
+            }
+        ));
+        assert!(take_background(&mut pending, 2, &signed_in()));
+        assert!(!take_background(&mut pending, 3, &signed_in()));
+        pending = true;
+        assert!(!take_background(&mut pending, 2, &Snapshot::default()));
+        assert!(!take_background(&mut pending, 3, &signed_in()));
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn closing_to_tray_is_opt_in_and_independent_of_autostart() {
+        let mut probe = Probe::new(960., 950.);
+        let mut screen = view(&probe);
+        screen.restore(serde_json::from_str(r#"{"auto_claim":true}"#).ok());
+        assert!(!screen.close_to_tray);
+        let state = signed_in();
+        click(&mut probe, &mut screen, &state, "Настройки");
+        click(
+            &mut probe,
+            &mut screen,
+            &state,
+            "Работать после закрытия окна",
+        );
+        let mut restored = view(&probe);
+        restored.restore(Some(screen.saved()));
+        assert!(restored.close_to_tray);
+        assert!(!restored.autostart);
+        click(
+            &mut probe,
+            &mut screen,
+            &state,
+            "Работать после закрытия окна",
+        );
+        assert!(!screen.saved().close_to_tray);
     }
 
     #[cfg(any(target_os = "macos", windows))]

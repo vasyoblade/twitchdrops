@@ -20,6 +20,8 @@ pub(super) enum Icon {
     Bell,
     #[cfg(any(target_os = "macos", windows))]
     Power,
+    #[cfg(any(target_os = "macos", windows))]
+    Tray,
     #[cfg(target_os = "macos")]
     Moon,
     User,
@@ -64,6 +66,12 @@ impl Icon {
             p.rect_stroke(rect, radius * scale, stroke, StrokeKind::Middle);
         };
         match self {
+            #[cfg(any(target_os = "macos", windows))]
+            Self::Tray => {
+                outline((-9., -8.), (9., 8.), 2.);
+                line(&[(-9., -3.), (9., -3.)]);
+                line(&[(-4., 4.), (4., 4.)]);
+            }
             #[cfg(any(target_os = "macos", windows))]
             Self::Power => {
                 line(&[(0., -10.), (0., 0.)]);
