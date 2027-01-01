@@ -19,6 +19,8 @@ mod icon;
 #[cfg(any(target_os = "macos", windows))]
 mod indicator;
 mod login;
+#[cfg(any(target_os = "macos", windows))]
+mod notifications;
 mod rewards;
 mod session;
 mod settings;
@@ -95,7 +97,7 @@ pub fn run(
             view.claim |= auto_claim;
             Ok(Box::new(App {
                 #[cfg(any(target_os = "macos", windows))]
-                _indicator: indicator::attach(cc, &engine),
+                _indicator: indicator::attach(cc, &engine, view.notifications.enabled.clone()),
                 engine,
                 search,
                 saved: view.saved(),
@@ -119,6 +121,8 @@ fn load<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Saved {
+    #[cfg(any(target_os = "macos", windows))]
+    notifications: bool,
     auto_claim: bool,
     sidebar: bool,
     games: Vec<games::Entry>,
@@ -128,6 +132,8 @@ struct Saved {
 impl Default for Saved {
     fn default() -> Self {
         Self {
+            #[cfg(any(target_os = "macos", windows))]
+            notifications: false,
             auto_claim: false,
             sidebar: true,
             games: Vec::new(),
@@ -344,6 +350,8 @@ struct View {
     sleep_save_failed: bool,
     #[cfg(any(target_os = "macos", windows))]
     updater: updater::Updater,
+    #[cfg(any(target_os = "macos", windows))]
+    notifications: notifications::Preferences,
 }
 
 impl View {
@@ -375,6 +383,8 @@ impl View {
             sleep_save_failed: false,
             #[cfg(any(target_os = "macos", windows))]
             updater: updater::Updater::default(),
+            #[cfg(any(target_os = "macos", windows))]
+            notifications: notifications::Preferences::default(),
         }
     }
 
@@ -382,6 +392,8 @@ impl View {
         let first = saved.is_none();
         let saved = saved.unwrap_or_default();
         self.claim = saved.auto_claim;
+        #[cfg(any(target_os = "macos", windows))]
+        self.notifications.set(saved.notifications);
         self.sidebar = saved.sidebar;
         self.games = Games::restore(saved.games);
         self.channels.choices = saved.channels;
@@ -394,6 +406,8 @@ impl View {
     fn saved(&self) -> Saved {
         Saved {
             auto_claim: self.claim,
+            #[cfg(any(target_os = "macos", windows))]
+            notifications: self.notifications.is_enabled(),
             sidebar: self.sidebar,
             games: self.games.list.clone(),
             channels: self.channels.choices.clone(),
@@ -885,6 +899,25 @@ mod tests {
             assert!(click(&mut probe, &mut view, &signed_in(), label).is_none());
             assert_eq!((view.claim, view.keep_awake), (claim, awake), "{label}");
         }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn system_notifications_are_opt_in_and_persist_independently() {
+        let mut probe = Probe::new(960., 840.);
+        let mut screen = view(&probe);
+        screen.restore(serde_json::from_str(r#"{"auto_claim":true}"#).ok());
+        assert!(!screen.notifications.is_enabled());
+        let state = signed_in();
+        click(&mut probe, &mut screen, &state, "Настройки");
+        click(&mut probe, &mut screen, &state, "Системные уведомления");
+        let json = serde_json::to_vec(&screen.saved()).unwrap();
+        let mut restored = view(&probe);
+        restored.restore(serde_json::from_slice(&json).ok());
+        assert!(restored.notifications.is_enabled());
+        assert!(restored.claim);
+        click(&mut probe, &mut screen, &state, "Системные уведомления");
+        assert!(!screen.saved().notifications);
     }
 
     #[test]
