@@ -70,13 +70,17 @@ pub fn lock(dir: &Path) -> Result<File> {
 }
 
 pub(crate) fn save_json(path: &Path, value: &impl Serialize) -> Result<()> {
+    save_bytes(path, &serde_json::to_vec(value)?)
+}
+
+pub(crate) fn save_bytes(path: &Path, value: &[u8]) -> Result<()> {
     let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
     let mut opts = File::options();
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
     let mut file = opts.write(true).create_new(true).open(&tmp)?;
     let result = (|| {
-        file.write_all(&serde_json::to_vec(value)?)?;
+        file.write_all(value)?;
         file.sync_all()?;
         drop(file);
         fs::rename(&tmp, path)?;
