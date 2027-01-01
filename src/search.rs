@@ -1,4 +1,5 @@
-//! Anonymous Twitch category search. Only names and slugs are persisted.
+//! Anonymous Twitch category and channel search.
+use crate::twitch::{Channel, channel_profile, valid_login};
 use anyhow::{Context, Result, ensure};
 use reqwest::blocking::Client;
 use serde_json::{Value, json};
@@ -60,6 +61,16 @@ query GameNames($text: String!) {
     }
 }"#;
 
+const CHANNELS: &str = r#"
+query ChannelNames($text: String!) {
+    searchFor(userQuery: $text, platform: "web") {
+        channels { edges { item { ... on User {
+            id login profileImageURL(width: 70)
+            stream { viewersCount game { displayName } }
+        } } } }
+    }
+}"#;
+
 impl Search {
     pub fn games(&self, text: &str) -> Result<Vec<Game>> {
         let mut body = self.query(text, "boxArtURL(width: 54, height: 72)")?;
@@ -82,17 +93,47 @@ impl Search {
     }
 
     fn query(&self, text: &str, art: &str) -> Result<Value> {
-        let query = QUERY.replace("__ART__", art);
+        self.request("GameNames", &QUERY.replace("__ART__", art), text)
+    }
+
+    pub fn channels(&self, fragment: &str) -> Result<Vec<Channel>> {
+        // Never send a pasted URL, URL parameters or the rest of a pool to Twitch.
+        ensure!(
+            valid_login(fragment) && fragment.len() >= 2,
+            "Проверьте имя канала"
+        );
+        let body = self.request("ChannelNames", CHANNELS, fragment)?;
+        parse_channels(&body["data"], fragment)
+    }
+
+    fn request(&self, name: &str, query: &str, text: &str) -> Result<Value> {
         let res = self
             .http
             .post("https://gql.twitch.tv/gql")
             .header("Client-Id", &self.client_id)
             .timeout(Duration::from_secs(4))
-            .json(&json!({"operationName":"GameNames","query":query,"variables":{"text":text}}))
+            .json(&json!({"operationName":name,"query":query,"variables":{"text":text}}))
             .send()?
             .error_for_status()?;
         Ok(serde_json::from_reader(res.take(256 * 1024))?)
     }
+}
+
+fn parse_channels(data: &Value, query: &str) -> Result<Vec<Channel>> {
+    let edges = data["searchFor"]["channels"]["edges"]
+        .as_array()
+        .context("Нет списка каналов Twitch")?;
+    let query = query.to_ascii_lowercase();
+    let mut seen = std::collections::HashSet::new();
+    Ok(edges
+        .iter()
+        .filter_map(|edge| {
+            let user = &edge["item"];
+            channel_profile(user, &user["stream"])
+        })
+        .filter(|c| c.login.contains(&query) && seen.insert(c.login.clone()))
+        .take(20)
+        .collect())
 }
 
 fn parse(data: &Value, text: &str) -> Result<Vec<Game>> {
@@ -139,6 +180,32 @@ fn parse(data: &Value, text: &str) -> Result<Vec<Game>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn anonymous_channels_include_offline_logins_and_optional_profile_metadata() {
+        let user = json!({"id":"1", "login":"FoO", "profileImageURL":"https://static-cdn.jtvnw.net/avatar.png",
+            "stream":{"viewersCount":170, "game":{"displayName":"Rust"}}});
+        let results = parse_channels(
+            &json!({"searchFor":{"channels":{"edges":[
+                {"item":user},{"item":user}, {"item":{"id":"2","login":"food","stream":null}},
+                {"item":{"id":"3","login":"foo.invalid"}}, {"item":{"id":"4","login":"other"}}
+            ]}}}),
+            "FO",
+        )
+        .unwrap();
+        assert_eq!(results.len(), 2);
+        assert!(results[0].live);
+        assert_eq!(results[0].login, "foo");
+        assert_eq!(results[0].viewers, 170);
+        assert_eq!(results[0].game.as_deref(), Some("Rust"));
+        assert_eq!(
+            results[0].avatar_url.as_deref(),
+            Some("https://static-cdn.jtvnw.net/avatar.png")
+        );
+        assert!(!results[1].live);
+        assert!(results[1].avatar_url.is_none());
+        assert!(parse_channels(&Value::Null, "foo").is_err());
+    }
 
     #[test]
     fn cover_art_is_optional_merged_by_slug_and_never_persisted() {

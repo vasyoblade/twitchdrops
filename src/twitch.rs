@@ -81,6 +81,9 @@ pub fn category(input: &str) -> Result<String> {
 pub struct Channel {
     pub id: String,
     pub login: String,
+    pub avatar_url: Option<String>,
+    pub live: bool,
+    pub game: Option<String>,
     pub viewers: u64,
 }
 
@@ -91,17 +94,32 @@ pub fn valid_login(login: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-fn make_channel(user: &Value, stream: &Value) -> Option<Channel> {
+/// Anonymous search can also return offline users. Only make_channel accepts
+/// an entry for use in a playback session.
+pub(crate) fn channel_profile(user: &Value, stream: &Value) -> Option<Channel> {
     let login = user["login"].as_str()?.to_ascii_lowercase();
     let id = user["id"].as_str()?;
-    if !stream.is_object() || !valid_login(&login) || id.is_empty() {
+    if !valid_login(&login) || id.is_empty() {
         return None;
     }
     Some(Channel {
         id: id.into(),
         login,
+        avatar_url: user["profileImageURL"]
+            .as_str()
+            .filter(|url| !url.is_empty() && url.len() <= 4096)
+            .map(str::to_owned),
+        live: stream.is_object(),
+        game: stream["game"]["displayName"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 200 && !s.contains(char::is_control))
+            .map(str::to_owned),
         viewers: stream["viewersCount"].as_u64().unwrap_or(0),
     })
+}
+
+fn make_channel(user: &Value, stream: &Value) -> Option<Channel> {
+    channel_profile(user, stream).filter(|channel| channel.live)
 }
 
 fn live_channel(user: &Value, login: &str, slug: &str) -> Option<Channel> {

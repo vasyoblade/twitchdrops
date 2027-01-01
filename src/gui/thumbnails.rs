@@ -5,7 +5,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
+use eframe::egui::{ColorImage, Context, Image, Rect, TextureHandle, TextureOptions, Ui};
 use image::{ImageFormat, ImageReader, Limits};
 use reqwest::blocking::Client;
 use url::Url;
@@ -26,6 +26,25 @@ pub(super) struct Thumbnails {
 }
 
 impl Thumbnails {
+    /// Shared by the active stream and the visible rows of the channel picker.
+    pub(super) fn avatar(&mut self, ui: &Ui, rect: Rect, url: Option<&str>) {
+        if !ui.is_rect_visible(rect) {
+            return;
+        }
+        let radius = rect.width() / 2.;
+        if let Some(url) = url.filter(|url| cdn_url(url).is_some())
+            && let Some(texture) = self.get(url)
+        {
+            Image::from_texture(&texture)
+                .corner_radius(radius)
+                .paint_at(ui, rect);
+        } else {
+            ui.painter()
+                .circle_filled(rect.center(), radius, super::BORDER);
+            super::Icon::User.paint(ui.painter(), rect.center(), radius * 1.22, super::LILAC);
+        }
+    }
+
     pub(super) fn get(&mut self, url: &str) -> Option<TextureHandle> {
         if let Some((texture, touched)) = self.cache.get_mut(url) {
             if texture.is_some() {

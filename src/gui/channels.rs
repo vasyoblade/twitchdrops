@@ -1,11 +1,14 @@
 //! Per-game channel preferences. Twitch requests stay on the engine thread.
+mod search;
+
 use std::collections::BTreeMap;
 
-use eframe::egui::{self, Context, Modal, Rect, ScrollArea, TextEdit, Ui, vec2};
+use eframe::egui::{self, Context, Modal, Rect, ScrollArea, Ui, vec2};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    CORAL, Command, Icon, MUTED, Snapshot, TWITCH_LINE, TWITCH_PANEL, WHITE, session, text, title,
+    Command, Icon, MUTED, Search, Snapshot, TWITCH_LINE, TWITCH_PANEL, Thumbnails, WHITE, text,
+    title,
     widgets::{self, Tone},
 };
 use crate::{engine::ChannelChoice, twitch};
@@ -33,6 +36,8 @@ pub(super) struct Channels {
     pub(super) choices: Choices,
     editor: Option<(String, Preference)>,
     request_list: bool,
+    search: search::Lookup,
+    pub(super) profile: search::Profile,
 }
 
 fn login(input: &str) -> Option<String> {
@@ -104,7 +109,7 @@ impl Preference {
         }
     }
 
-    fn controls(&mut self, ui: &mut Ui) -> Result<ChannelChoice, &'static str> {
+    fn controls(&mut self, ui: &mut Ui) {
         ui.horizontal(|ui| {
             for (mode, label) in [
                 (Mode::Auto, "Авто"),
@@ -128,71 +133,43 @@ impl Preference {
             Mode::Manual => "Только этот канал. Drops дождётся эфира с наградами по игре.",
         };
         ui.label(text(description, 13., MUTED));
-        let field = match self.mode {
-            Mode::Auto => None,
-            Mode::Pool => Some((&mut self.pool, "Логины через запятую")),
-            Mode::Manual => Some((&mut self.manual, "Логин или ссылка на канал Twitch")),
-        };
-        if let Some((input, hint)) = field {
-            ui.add(
-                TextEdit::singleline(input)
-                    .hint_text(hint)
-                    .char_limit(1200)
-                    .desired_width(f32::INFINITY)
-                    .margin(8),
-            );
-        }
-        let choice = self.choice();
-        if let Err(reason) = choice {
-            ui.label(text(reason, 12., CORAL));
-        }
-        choice
     }
-    fn suggestions(
-        &mut self,
-        ui: &mut Ui,
-        state: &Snapshot,
-        choice: &Result<ChannelChoice, &'static str>,
-    ) {
-        ScrollArea::vertical()
-            .max_height(120.)
-            .auto_shrink([false, false])
-            .show(ui, |ui| match &state.channel_list {
-                Some(Ok(list)) if !list.is_empty() => {
-                    ui.spacing_mut().item_spacing.y = 2.;
-                    for channel in list.iter() {
-                        let picked = match choice {
-                            Ok(ChannelChoice::Manual(name)) => *name == channel.login,
-                            Ok(ChannelChoice::Pool(names)) => names.contains(&channel.login),
-                            _ => false,
-                        };
-                        let label = format!(
-                            "{}  ·  {} зр.",
-                            channel.login,
-                            session::grouped(channel.viewers)
-                        );
-                        if ui
-                            .add_sized(
-                                [ui.available_width(), 30.],
-                                egui::Button::selectable(picked, label),
-                            )
-                            .clicked()
-                        {
-                            self.pick(&channel.login);
+
+    fn selection(&mut self, ui: &mut Ui) {
+        let names = match self.mode {
+            Mode::Auto => return,
+            Mode::Pool => pool(&self.pool).unwrap_or_default(),
+            Mode::Manual => login(&self.manual).into_iter().collect(),
+        };
+        ui.horizontal(|ui| {
+            ui.set_height(28.);
+            if names.is_empty() {
+                ui.label(text("Выберите канал в результатах поиска", 13., MUTED));
+                return;
+            }
+            ScrollArea::horizontal().max_height(28.).show(ui, |ui| {
+                for name in names {
+                    let label = format!("{name}   ×");
+                    if ui
+                        .add(
+                            egui::Button::new(title(label, 13., WHITE))
+                                .fill(TWITCH_LINE)
+                                .corner_radius(6),
+                        )
+                        .on_hover_text("Убрать канал")
+                        .clicked()
+                    {
+                        if self.mode == Mode::Pool {
+                            self.pick(&name);
+                        } else {
+                            self.manual.clear();
                         }
                     }
                 }
-                Some(Ok(_)) => {
-                    ui.label(text("Подходящих эфиров пока нет", 13., MUTED));
-                }
-                Some(Err(error)) => {
-                    ui.label(text(error, 13., CORAL));
-                }
-                None => {
-                    ui.label(text("Ищу эфиры…", 13., MUTED));
-                }
             });
+        });
     }
+
     fn apply(&mut self, choice: &ChannelChoice) {
         match choice {
             ChannelChoice::Auto => self.mode = Mode::Auto,
@@ -250,6 +227,7 @@ impl Channels {
                 draft.manual = state.channel.clone().unwrap_or_default();
             }
             self.editor = Some((state.slug.clone(), draft));
+            self.search.reset();
             self.request_list = state.running
                 && state
                     .channel_list_updated
@@ -258,7 +236,19 @@ impl Channels {
         button.rect
     }
 
-    pub(super) fn show(&mut self, ctx: &Context, state: &Snapshot) -> Option<Command> {
+    pub(super) fn poll(&mut self, ctx: &Context, client: &Search, state: &Snapshot) {
+        self.profile.poll(ctx, client, state);
+        if self.editor.is_some() {
+            self.search.poll(ctx, client);
+        }
+    }
+
+    pub(super) fn show(
+        &mut self,
+        ctx: &Context,
+        state: &Snapshot,
+        images: &mut Thumbnails,
+    ) -> Option<Command> {
         let (slug, draft) = self.editor.as_mut()?;
         if slug != &state.slug {
             self.editor = None;
@@ -280,23 +270,19 @@ impl Channels {
                     ui.label(title("Выбор стримера", 19., WHITE));
                     ui.with_layout(widgets::from_right(), |ui| {
                         close = widgets::icon_button(ui, Icon::Close, "Закрыть").clicked();
+                        if state.running
+                            && state.channel_list.is_some()
+                            && widgets::icon_button(ui, Icon::Refresh, "Обновить список эфиров")
+                                .clicked()
+                        {
+                            action = Some(Command::LoadChannels(slug.clone()));
+                        }
                     });
                 });
-                let choice = draft.controls(ui);
-                if state.running {
-                    ui.horizontal(|ui| {
-                        ui.label(title("Эфиры с Drops", 14., WHITE));
-                        ui.with_layout(widgets::from_right(), |ui| {
-                            if state.channel_list.is_some()
-                                && widgets::icon_button(ui, Icon::Refresh, "Обновить список эфиров")
-                                    .clicked()
-                            {
-                                action = Some(Command::LoadChannels(slug.clone()));
-                            }
-                        });
-                    });
-                    draft.suggestions(ui, state, &choice);
-                }
+                draft.controls(ui);
+                draft.selection(ui);
+                self.search.show(ui, state, draft, images);
+                let choice = draft.choice();
                 ui.horizontal(|ui| {
                     if state.running
                         && let Some(current) = &state.channel
@@ -446,7 +432,7 @@ mod tests {
         );
         assert!(click("Сменить").is_none());
         assert!(click("Мой пул").is_none());
-        assert!(click("foo  ·  42 зр.").is_none());
+        assert!(click("foo").is_none());
         assert!(
             matches!(click("Применить"),Some(Command::SetChannels{slug,choice:ChannelChoice::Pool(names)}) if slug=="rust" && names==["foo"])
         );
