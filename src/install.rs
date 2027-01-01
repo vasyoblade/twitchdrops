@@ -229,36 +229,15 @@ fn unpack(work: &Path, app: &Path) -> Result<()> {
     Ok(())
 }
 
-fn copy_quarantine(archive: &Path, app: &Path) -> Result<()> {
-    const KEY: &str = "com.apple.quarantine";
-    let attrs = Command::new("/usr/bin/xattr").arg(archive).output()?;
-    ensure!(attrs.status.success(), "Не удалось проверить атрибуты ZIP");
-    if String::from_utf8_lossy(&attrs.stdout)
-        .lines()
-        .any(|k| k == KEY)
-    {
-        let data = Command::new("/usr/bin/xattr")
-            .args(["-px", KEY])
-            .arg(archive)
-            .output()?;
-        let value: String = std::str::from_utf8(&data.stdout)?
-            .split_whitespace()
-            .collect();
-        ensure!(
-            data.status.success() && !value.is_empty(),
-            "Нет данных карантина ZIP"
-        );
-        let result = Command::new("/usr/bin/xattr")
-            .args(["-wx", KEY, &value])
-            .arg(app)
-            .arg(app.join(EXECUTABLE))
-            .output()?;
-        ensure!(
-            result.status.success(),
-            "Не удалось сохранить атрибуты карантина macOS"
-        );
-    }
-    Ok(())
+/// The user has already allowed Drops, and this version comes from its release.
+/// With the mark of a download macOS would block every update until the user
+/// allows it in System Settings again.
+fn release_from_quarantine(app: &Path) {
+    // If this fails, macOS only asks once more.
+    let _ = Command::new("/usr/bin/xattr")
+        .args(["-dr", "com.apple.quarantine"])
+        .arg(app)
+        .output();
 }
 
 pub struct Prepared {
@@ -326,8 +305,8 @@ pub fn prepare(archive: &Path, version: &str, sha256: &str) -> Result<Prepared> 
     );
     let app = update.staging.join("Drops.app");
     unpack(&update.staging, &app).context("Не удалось распаковать обновление")?;
-    copy_quarantine(archive, &app)?;
     verify(&app, version).context("Не удалось проверить обновление")?;
+    release_from_quarantine(&app);
     fs::remove_file(zip)?;
     Ok(update)
 }
@@ -480,6 +459,26 @@ mod tests {
         let result = test(&exe, paths);
         fs::remove_dir_all(root)?;
         result
+    }
+
+    #[test]
+    fn a_checked_update_is_not_marked_as_a_download() -> Result<()> {
+        fake_installation(|exe, _| {
+            let app = bundle(exe)?;
+            let xattr = |args: &[&str]| Command::new("/usr/bin/xattr").args(args).arg(app).output();
+            let marked = || -> Result<bool> {
+                let names = xattr(&["-r"])?.stdout;
+                Ok(String::from_utf8(names)?.contains("com.apple.quarantine"))
+            };
+            xattr(&["-wr", "com.apple.quarantine", "0081;00000000;Drops;"])?;
+            assert!(marked()?);
+            release_from_quarantine(app);
+            assert!(!marked()?);
+            // Usually there is nothing to remove.
+            release_from_quarantine(app);
+            assert_eq!(fs::read(exe)?, b"running");
+            Ok(())
+        })
     }
 
     #[test]
