@@ -738,27 +738,30 @@ fn check_interval(seconds: u64) -> String {
     }
 }
 
-fn check_times(state: &Snapshot, now: SystemTime) -> (String, Option<String>) {
-    let last = match state.updated {
-        None => "пока не было".into(),
-        Some(at) => match now.duration_since(at).unwrap_or_default().as_secs() {
-            0 => "только что".into(),
-            seconds => format!("{} назад", check_interval(seconds)),
-        },
-    };
-    let next = state.running.then(|| {
-        let Some(at) = state.next_check else {
-            return "—".into();
-        };
+fn check_seconds(state: &Snapshot, now: SystemTime) -> (Option<u64>, Option<u64>) {
+    let elapsed = state
+        .updated
+        .map(|at| now.duration_since(at).unwrap_or_default().as_secs());
+    let remaining = state.next_check.map(|at| {
         let left = at.duration_since(now).unwrap_or_default();
-        if left.is_zero() {
-            return "идёт сейчас".into();
-        }
-        // Round the countdown up so it never reads "через 0 с".
-        let seconds = left
-            .as_secs()
-            .saturating_add(u64::from(left.subsec_nanos() > 0));
-        format!("через {}", check_interval(seconds))
+        // Round up so a future check never reads "00:00".
+        left.as_secs()
+            .saturating_add(u64::from(left.subsec_nanos() > 0))
+    });
+    (elapsed, remaining)
+}
+
+fn check_times(state: &Snapshot, now: SystemTime) -> (String, Option<String>) {
+    let (elapsed, remaining) = check_seconds(state, now);
+    let last = match elapsed {
+        None => "пока не было".into(),
+        Some(0) => "только что".into(),
+        Some(seconds) => format!("{} назад", check_interval(seconds)),
+    };
+    let next = state.running.then(|| match remaining {
+        None => "—".into(),
+        Some(0) => "идёт сейчас".into(),
+        Some(seconds) => format!("через {}", check_interval(seconds)),
     });
     (last, next)
 }

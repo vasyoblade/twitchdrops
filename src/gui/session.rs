@@ -8,7 +8,7 @@ use eframe::egui::{
 
 use super::{
     CORAL, Command, FAINT, GREEN, Icon, LILAC, MUTED, Snapshot, TWITCH, TWITCH_LINE, TWITCH_TEXT,
-    View, WHITE, check_times, heading_font, rewards, text, traffic,
+    View, WHITE, check_seconds, check_times, heading_font, rewards, text, traffic,
     widgets::{self, Tone, line},
 };
 use crate::engine::Reward;
@@ -120,7 +120,7 @@ impl View {
         self.now(ui, state);
         let channel_action = self.channels.show(ui.ctx(), state, &mut self.thumbnails);
         let action = if state.updated.is_some() {
-            self.checks(ui, state)
+            self.checks(ui, state, SystemTime::now())
         } else {
             None
         };
@@ -320,75 +320,192 @@ impl View {
     }
 
     /// When Twitch was asked last and how much was downloaded.
-    fn checks(&mut self, ui: &mut Ui, state: &Snapshot) -> Option<Command> {
-        let mut action = None;
-        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::hover());
-        let row = rect;
+    fn checks(&self, ui: &mut Ui, state: &Snapshot, now: SystemTime) -> Option<Command> {
+        let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::hover());
         let y = row.center().y;
+        let p = ui.painter();
         let font = || FontId::proportional(12.5);
-
+        let traffic_left = row.right() - 104.;
         let pictures = self.thumbnails.bytes;
+        Icon::Download.paint(p, pos2(traffic_left + 8., y), 14., FAINT);
         let used = traffic(state.bytes.saturating_add(pictures));
-        let used = line(ui, &used, font(), MUTED, f32::INFINITY);
-        let start = row.right() - used.size().x;
-        Icon::Download.paint(ui.painter(), pos2(start - 13., y), 14., FAINT);
-        let hint = Rect::from_min_max(pos2(start - 22., rect.top()), row.right_bottom());
-        ui.interact(hint, ui.id().with("traffic"), Sense::hover())
-            .on_hover_text(format!(
-                "Скачано за сессию, из них картинки — {}",
-                traffic(pictures)
-            ));
-        ui.painter()
-            .galley(pos2(start, y - used.size().y / 2.), used, MUTED);
+        p.text(
+            row.right_center(),
+            Align2::RIGHT_CENTER,
+            used,
+            font(),
+            MUTED,
+        );
+        ui.interact(
+            row.with_min_x(traffic_left),
+            ui.id().with("traffic"),
+            Sense::hover(),
+        )
+        .on_hover_text(format!(
+            "Скачано за сессию, из них картинки — {}",
+            traffic(pictures)
+        ));
 
-        let now = SystemTime::now();
-        let (last, next) = check_times(state, now);
-        let last = format!("Проверено {last}");
-        let full = next
-            .as_ref()
-            .map(|next| format!("{last}  ·  следующая проверка {next}"));
-        let left = row.left() + 22.;
-        Icon::Clock.paint(ui.painter(), pos2(row.left() + 8., y), 15., FAINT);
-        let room = start - left - 62.;
-        let mut label = line(ui, full.as_ref().unwrap_or(&last), font(), MUTED, room);
-        if label.elided {
-            // Keep both timers visible when the window is narrow.
-            let short = next.map_or_else(|| last.clone(), |next| format!("{last}  ·  {next}"));
-            label = line(ui, &short, font(), MUTED, room);
-            let spot = Rect::from_min_max(
-                pos2(row.left(), rect.top()),
-                pos2(left + label.size().x, rect.bottom()),
-            );
-            ui.interact(spot, ui.id().with("checked"), Sense::hover())
-                .on_hover_text(full.as_ref().unwrap_or(&last));
+        // Only the window width decides which labels fit. Neither a tick nor
+        // changing traffic units may move the separator or the refresh target.
+        Icon::Clock.paint(p, pos2(row.left() + 8., y), 15., FAINT);
+        let label = |x, value: &str| {
+            p.text(pos2(x, y), Align2::LEFT_CENTER, value, font(), MUTED)
+                .right()
+        };
+        let timer = |x, seconds: u64| {
+            let value = if seconds < 3600 {
+                format!("{:02}:{:02}", seconds / 60, seconds % 60)
+            } else {
+                format!(
+                    "{}:{:02}:{:02}",
+                    seconds / 3600,
+                    seconds / 60 % 60,
+                    seconds % 60
+                )
+            };
+            p.text(
+                pos2(x, y),
+                Align2::LEFT_CENTER,
+                value,
+                FontId::monospace(13.),
+                MUTED,
+            )
+            .right()
+        };
+        let (elapsed, remaining) = check_seconds(state, now);
+        let last = label(row.left() + 22., "Проверено") + 5.;
+        match elapsed {
+            None => {
+                label(last, "пока не было");
+            }
+            Some(0) => {
+                label(last, "только что");
+            }
+            Some(seconds) => {
+                label(timer(last, seconds) + 4., "назад");
+            }
         }
-        let end = left + label.size().x;
-        ui.painter()
-            .galley(pos2(left, y - label.size().y / 2.), label, MUTED);
-        if state.running {
-            // Twitch updates minutes slowly, so checking more often shows nothing new.
-            let recent = state
-                .updated
-                .and_then(|at| now.duration_since(at).ok())
-                .is_some_and(|age| age.as_secs() < 15);
-            let checking = state.next_check.is_none_or(|at| at <= now);
-            let spot = Rect::from_center_size(pos2(end + 20., y), Vec2::splat(28.));
-            widgets::inside(ui, spot, widgets::from_left(), |ui| {
-                ui.add_enabled_ui(!recent && !checking, |ui| {
-                    if widgets::icon_button(ui, Icon::Refresh, "Проверить сейчас").clicked()
-                    {
-                        action = Some(Command::Refresh);
-                    }
-                });
-            });
+        if !state.running {
+            return None;
         }
-        action
+
+        let separator = last + 98.;
+        let next = if row.width() >= 600. {
+            label(separator, "·   следующая проверка") + 4.
+        } else {
+            label(separator, "·") + 13.
+        };
+        match remaining {
+            Some(0) => {
+                label(next, "идёт сейчас");
+            }
+            Some(seconds) => {
+                timer(label(next, "через") + 5., seconds);
+            }
+            None => {
+                label(next, "—");
+            }
+        }
+        let spot = Rect::from_center_size(pos2(next + 107., y), Vec2::splat(28.));
+        ui.interact(
+            row.with_max_x(spot.left()),
+            ui.id().with("checked"),
+            Sense::hover(),
+        )
+        .on_hover_ui(|ui| {
+            let (last, next) = check_times(state, now);
+            ui.label(format!(
+                "Проверено {last} · следующая проверка {}",
+                next.unwrap_or_default()
+            ));
+        });
+
+        // Twitch updates minutes slowly, so checking more often shows nothing new.
+        let recent = elapsed.is_some_and(|age| age < 15);
+        let checking = remaining.is_none_or(|seconds| seconds == 0);
+        widgets::inside(ui, spot, widgets::from_left(), |ui| {
+            ui.add_enabled_ui(!recent && !checking, |ui| {
+                widgets::icon_button(ui, Icon::Refresh, "Проверить сейчас")
+                    .clicked()
+                    .then_some(Command::Refresh)
+            })
+            .inner
+        })
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn check_row_stays_in_place_for_a_whole_refresh_cycle() {
+        use super::super::probe::{Probe, click, labels};
+        use eframe::egui::{CentralPanel, Frame, Shape};
+        use std::time::Duration;
+
+        let start = SystemTime::UNIX_EPOCH;
+        for (width, scale) in [460., 599., 600., 780.]
+            .into_iter()
+            .flat_map(|w| [(w, 1.), (w, 2.)])
+        {
+            let mut probe = Probe::new(width, 40.);
+            probe.ctx.set_pixels_per_point(scale);
+            probe.frame(vec![], |_| {});
+            let view = View::new(
+                &probe.ctx,
+                &eframe::icon_data::from_png_bytes(super::super::ICON_PNG).unwrap(),
+            );
+            let mut state = Snapshot {
+                running: true,
+                updated: Some(start),
+                next_check: Some(start + Duration::from_secs(85)),
+                ..Default::default()
+            };
+            let mut reference = None;
+            let mut refresh = None;
+            let mut suffix = None;
+            for second in 0..=85 {
+                let now = start + Duration::from_secs(second);
+                state.bytes = [0, 1023, 1024, 1_048_575, 1_048_576][second as usize % 5];
+                let events = match (second, refresh) {
+                    // egui hit-tests against the preceding frame. Allow one
+                    // frame after the 15-second cooldown to enable the button.
+                    (14 | 16 | 85, Some(pos)) => click(pos),
+                    _ => vec![],
+                };
+                let mut action = None;
+                let output = probe.frame(events, |ctx| {
+                    CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                        action = view.checks(ui, &state, now);
+                    });
+                });
+                assert_eq!(output.pixels_per_point, scale);
+                assert_eq!(matches!(action, Some(Command::Refresh)), second == 16);
+                let icons: Vec<_> = output
+                    .shapes
+                    .iter()
+                    .filter(|s| matches!(s.shape, Shape::Path(_) | Shape::CubicBezier(_)))
+                    .map(|s| s.shape.visual_bounding_rect())
+                    .collect();
+                // Click the same point on the refresh arrow before, during and
+                // after the interval in which manual refresh is allowed.
+                refresh.get_or_insert(icons.last().unwrap().center());
+                let marker = if width < 600. {
+                    "·"
+                } else {
+                    "·   следующая проверка"
+                };
+                let geometry = (icons, labels(&output, marker)[0]);
+                assert_eq!(&geometry, reference.get_or_insert_with(|| geometry.clone()));
+                if second > 0 {
+                    let x = labels(&output, "назад")[0].left();
+                    assert_eq!(x, *suffix.get_or_insert(x));
+                }
+            }
+        }
+    }
 
     #[test]
     fn next_reward_is_the_one_that_needs_the_least_time() {
