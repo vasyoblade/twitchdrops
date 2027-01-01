@@ -178,20 +178,43 @@ fn active_games(rows: &[Value], in_progress: bool, now: DateTime<Utc>) -> Vec<Dr
     games
 }
 
+pub struct GameList {
+    pub games: Vec<DropGame>,
+    pub limited: bool,
+    pub inventory: Option<Value>,
+}
+
 fn games_from_catalogue(
     dashboard: Result<Value>,
+    load_progress: bool,
     inventory: impl FnOnce() -> Result<Value>,
-) -> Result<(Vec<DropGame>, bool)> {
+) -> Result<GameList> {
     if let Ok(data) = dashboard
         && let Ok(Some(rows)) = dashboard_rows(&data)
     {
-        return Ok((active_games(rows, false, Utc::now()), false));
+        let games = active_games(rows, false, Utc::now());
+        // A running session already refreshes the inventory. At launch an
+        // optional single request fills all covers, even for the recent tab.
+        let inventory = if load_progress && !games.is_empty() {
+            inventory().ok()
+        } else {
+            None
+        };
+        return Ok(GameList {
+            games,
+            limited: false,
+            inventory,
+        });
     }
     let data = inventory()?;
     let rows = data["currentUser"]["inventory"]["dropCampaignsInProgress"]
         .as_array()
         .context("Twitch не вернул список кампаний в инвентаре")?;
-    Ok((active_games(rows, true, Utc::now()), true))
+    Ok(GameList {
+        games: active_games(rows, true, Utc::now()),
+        limited: true,
+        inventory: Some(data),
+    })
 }
 
 fn has_drops(item: &Value) -> bool {
@@ -350,7 +373,11 @@ impl Api {
         self.gql(DASHBOARD, json!({"fetchRewardCampaigns":false}))
     }
 
-    pub fn drop_games(&mut self, cancelled: impl Fn() -> bool) -> Result<(Vec<DropGame>, bool)> {
+    pub fn drop_games(
+        &mut self,
+        load_progress: bool,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<GameList> {
         let check = || {
             ensure!(!cancelled(), "Загрузка списка игр остановлена");
             Ok(())
@@ -359,7 +386,7 @@ impl Api {
         check()?;
         self.validate()?;
         check()?;
-        games_from_catalogue(self.dashboard(), || {
+        games_from_catalogue(self.dashboard(), load_progress, || {
             check()?;
             self.inventory()
         })
@@ -453,8 +480,22 @@ mod tests {
     #[test]
     fn game_catalogue_falls_back_to_inventory_only_when_unavailable() {
         let dashboard = json!({"currentUser":{"dropCampaigns":[]}});
-        let (games, limited) = games_from_catalogue(Ok(dashboard), || unreachable!()).unwrap();
-        assert!(games.is_empty() && !limited);
+        let list = games_from_catalogue(Ok(dashboard), true, || unreachable!()).unwrap();
+        assert!(list.games.is_empty() && !list.limited);
+
+        let dashboard = json!({"currentUser":{"dropCampaigns":[
+            {"game":{"name":"Rust"},"status":"ACTIVE"}
+        ]}});
+        let list = games_from_catalogue(Ok(dashboard.clone()), false, || unreachable!()).unwrap();
+        assert_eq!(list.games.len(), 1);
+        assert!(list.inventory.is_none());
+        let list =
+            games_from_catalogue(Ok(dashboard.clone()), true, || anyhow::bail!("timeout")).unwrap();
+        assert_eq!(list.games.len(), 1);
+        assert!(list.inventory.is_none());
+        let list =
+            games_from_catalogue(Ok(dashboard), true, || Ok(json!({"inventory":{}}))).unwrap();
+        assert!(list.inventory.is_some() && !list.limited);
 
         let tv = json!({"currentUser":{"dropCampaigns":null}});
         let data = json!({"currentUser":{"inventory":{"dropCampaignsInProgress":[
@@ -464,13 +505,14 @@ mod tests {
             {"game":{"name":"Past"}, "endAt":"2000-01-01T00:00:00Z"}
         ]}}});
         for dashboard in [Ok(tv), Err(anyhow::anyhow!("unavailable"))] {
-            let (games, limited) = games_from_catalogue(dashboard, || Ok(data.clone())).unwrap();
-            assert!(limited);
-            assert_eq!(games.len(), 1);
-            assert_eq!(games[0].game.slug, "test-game");
-            assert_eq!(games[0].game.cover_url, None);
+            let list = games_from_catalogue(dashboard, true, || Ok(data.clone())).unwrap();
+            assert!(list.limited);
+            assert_eq!(list.inventory.as_ref(), Some(&data));
+            assert_eq!(list.games.len(), 1);
+            assert_eq!(list.games[0].game.slug, "test-game");
+            assert_eq!(list.games[0].game.cover_url, None);
         }
-        assert!(games_from_catalogue(Ok(Value::Null), || Ok(Value::Null)).is_err());
+        assert!(games_from_catalogue(Ok(Value::Null), false, || Ok(Value::Null)).is_err());
     }
 
     #[test]

@@ -36,6 +36,7 @@ impl Reward {
 pub struct Snapshot {
     pub account: Option<String>,
     pub games: Option<std::result::Result<Arc<[twitch::DropGame]>, String>>,
+    pub game_rewards: Arc<HashMap<String, Vec<Reward>>>,
     pub games_limited: bool,
     // A saved sign-in that Twitch hasn't confirmed, for example while offline.
     pub can_restore: bool,
@@ -65,6 +66,30 @@ pub struct Snapshot {
 }
 
 impl Snapshot {
+    fn update_game_rewards(&mut self, data: &serde_json::Value, now: SystemTime) {
+        let mut next = campaign::inventory_progress(data, now.into());
+        // A fresh inventory can still contain an instance we just claimed.
+        for (slug, rewards) in &mut next {
+            if let Some(old) = self.game_rewards.get(slug) {
+                for reward in rewards.iter_mut().filter(|r| r.ready()) {
+                    if old
+                        .iter()
+                        .any(|r| r.claimed && r.claim_id == reward.claim_id)
+                    {
+                        reward.claimed = true;
+                    }
+                }
+            }
+        }
+        self.game_rewards = Arc::new(next);
+    }
+
+    fn remember_progress(&mut self) {
+        if !self.slug.is_empty() && !self.rewards.is_empty() {
+            Arc::make_mut(&mut self.game_rewards).insert(self.slug.clone(), self.rewards.clone());
+        }
+    }
+
     fn until_check(&self) -> Duration {
         self.next_check
             .and_then(|at| at.duration_since(SystemTime::now()).ok())
@@ -185,7 +210,9 @@ impl Snapshot {
             .iter_mut()
             .filter(|day| day.period == Period::Past)
             .flat_map(|day| &mut day.rewards);
-        claim_rewards(self.rewards.iter_mut().chain(past), ids, cancel, claim)
+        let result = claim_rewards(self.rewards.iter_mut().chain(past), ids, cancel, claim);
+        self.remember_progress();
+        result
     }
 
     // Twitch may return a stale inventory or cached past day immediately after
@@ -505,13 +532,18 @@ fn worker(
                     state.games = None;
                     state.games_limited = false;
                     publish(&mut state, &shared, &api);
-                    state.games = Some(match api.drop_games(|| cancel.load(Ordering::Acquire)) {
-                        Ok((games, limited)) => {
-                            state.games_limited = limited;
-                            Ok(games.into())
-                        }
-                        Err(err) => Err(format!("{err:#}")),
-                    });
+                    state.games = Some(
+                        match api.drop_games(!state.running, || cancel.load(Ordering::Acquire)) {
+                            Ok(list) => {
+                                state.games_limited = list.limited;
+                                if let Some(data) = list.inventory {
+                                    state.update_game_rewards(&data, SystemTime::now());
+                                }
+                                Ok(list.games.into())
+                            }
+                            Err(err) => Err(format!("{err:#}")),
+                        },
+                    );
                     wait = wait.saturating_sub(waiting_since.elapsed());
                 }
                 Command::Preview(id) => {
@@ -611,6 +643,7 @@ fn worker(
                                 api.bytes = 0;
                                 state = Snapshot {
                                     games: state.games.take(),
+                                    game_rewards: std::mem::take(&mut state.game_rewards),
                                     games_limited: state.games_limited,
                                     slug: slug.clone(),
                                     category,
@@ -922,7 +955,9 @@ impl Job {
         }
         let now = SystemTime::now();
         let catalogue = campaign::catalogue(&data, &self.details, &self.slug, now.into());
+        state.update_game_rewards(&data, now);
         self.update_inventory(state, catalogue, now);
+        state.remember_progress();
         if self.claim
             && let Some(id) = state
                 .rewards
@@ -932,6 +967,7 @@ impl Job {
         {
             ensure!(!cancel.load(Ordering::Acquire), "Остановлено");
             claim_rewards(&mut state.rewards, &[id], cancel, |id| api.claim(id))?;
+            state.remember_progress();
             state.status = "Twitch подтвердил получение награды. Обновляю инвентарь…".into();
             self.next_discovery = self.next_discovery.min(SystemTime::now() + RECHECK);
             state.next_check = Some(self.next_discovery);
@@ -1417,6 +1453,29 @@ mod tests {
         })
         .unwrap();
         assert!(rewards[0].claimed && rewards[1].ready());
+    }
+
+    #[test]
+    fn catalogue_remembers_confirmed_claims_on_stop_and_switch_but_not_logout() {
+        let mut state = Snapshot {
+            slug: "rust".to_owned(),
+            rewards: vec![available("claim")],
+            ..Default::default()
+        };
+        state
+            .claim_selected(&["claim".into()], &AtomicBool::new(false), |_| Ok(()))
+            .unwrap();
+        assert!(state.game_rewards["rust"][0].claimed);
+        state.slug = "dota-2".into();
+        let data = serde_json::json!({"currentUser":{"inventory":{"dropCampaignsInProgress":[
+            {"id":"winter","game":{"slug":"rust"},"timeBasedDrops":[
+                {"id":"one","requiredMinutesWatched":60,
+                 "self":{"isClaimed":false,"currentMinutesWatched":60,"dropInstanceID":"claim"}}
+            ]}
+        ]}}});
+        state.update_game_rewards(&data, SystemTime::now());
+        assert!(state.game_rewards["rust"][0].claimed);
+        assert!(Snapshot::default().game_rewards.is_empty());
     }
 
     #[test]
