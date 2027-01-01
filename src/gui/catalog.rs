@@ -1,20 +1,20 @@
 //! Categories with live campaigns and games used on this device.
 use std::time::{Duration, Instant};
 
-use chrono::Local;
+use chrono::{DateTime, Local, Utc};
 use eframe::egui::{
     Align2, Color32, CursorIcon, FontId, Key, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2,
     WidgetInfo, WidgetType, pos2, vec2,
 };
 
 use super::{
-    CORAL, Command, Icon, LILAC, MUTED, Page, Snapshot, TWITCH, TWITCH_LINE, TWITCH_TEXT, View,
-    WHITE, heading_font,
+    CORAL, Command, GREEN, Icon, LILAC, MUTED, Page, Snapshot, TWITCH, TWITCH_LINE, TWITCH_TEXT,
+    View, WHITE, heading_font,
     icon::chevron,
-    text,
+    rewards, text,
     widgets::{self, Tone},
 };
-use crate::twitch::DropGame;
+use crate::{engine::Reward, twitch::DropGame};
 
 const COLUMNS: usize = 4;
 const GAP: f32 = 13.;
@@ -252,6 +252,7 @@ impl View {
         );
         let mut choice = None;
         let mut in_view = false;
+        let now = Utc::now();
         if games.is_empty() {
             empty(ui, shelf, state, self.catalog.recent);
         } else {
@@ -275,9 +276,13 @@ impl View {
                         .and_then(|e| e.cover.as_deref())
                 });
                 let texture = self.thumbnails.cover(cover, true);
-                if poster(ui, rect, game, texture.as_ref(), picked, live, compact).clicked()
-                    && !state.busy
-                {
+                let details = Poster {
+                    picked,
+                    live,
+                    compact,
+                    reward: cover_reward(state, &game.game.slug, now),
+                };
+                if poster(ui, rect, game, texture.as_ref(), details).clicked() && !state.busy {
                     choice = Some(game.game.clone());
                 }
             }
@@ -495,15 +500,53 @@ fn empty(ui: &mut Ui, area: Rect, state: &Snapshot, recent: bool) {
     }
 }
 
+// The session includes confirmed local claims and newly opened drops that
+// may not be in the inventory yet. Otherwise use the last inventory snapshot.
+fn cover_reward<'a>(state: &'a Snapshot, slug: &str, now: DateTime<Utc>) -> Option<&'a Reward> {
+    let rewards = if slug == state.slug && state.running && !state.rewards.is_empty() {
+        &state.rewards
+    } else {
+        state.game_rewards.get(slug)?
+    };
+    let current = rewards.iter().filter(|r| {
+        r.required > 0
+            && r.window.start.is_none_or(|start| start <= now)
+            && r.window.end.is_none_or(|end| now < end)
+    });
+    // A claim takes priority. Otherwise show progress toward the nearest
+    // reward, never an average of overlapping watch-time requirements.
+    current.min_by_key(|r| {
+        let priority = if r.ready() {
+            0
+        } else if r.claimed {
+            2
+        } else {
+            1
+        };
+        (priority, r.required.saturating_sub(r.current))
+    })
+}
+
+struct Poster<'a> {
+    picked: bool,
+    live: bool,
+    compact: bool,
+    reward: Option<&'a Reward>,
+}
+
 fn poster(
     ui: &mut Ui,
     cover: Rect,
     game: &DropGame,
     texture: Option<&eframe::egui::TextureHandle>,
-    picked: bool,
-    live: bool,
-    compact: bool,
+    details: Poster<'_>,
 ) -> Response {
+    let Poster {
+        picked,
+        live,
+        compact,
+        reward,
+    } = details;
     let bounds = cover.with_max_y(cover.bottom() + if compact { 51. } else { 59. });
     let title = &game.game.name;
     let r = ui
@@ -533,6 +576,40 @@ fn poster(
         p.rect_filled(check, 4, TWITCH);
         Icon::Check.paint(p, check.center(), 16., Color32::WHITE);
     }
+    if let Some(reward) = reward {
+        let (icon, color, label) = if reward.claimed {
+            (Icon::Check, GREEN, "Получено".to_owned())
+        } else if reward.ready() {
+            (Icon::Gift, GREEN, "Готово".to_owned())
+        } else {
+            (Icon::Clock, WHITE, rewards::percent(reward))
+        };
+        let label = p.layout_no_wrap(label, heading_font(11.), color);
+        let badge = Rect::from_min_size(
+            art.left_bottom() + vec2(6., -30.),
+            vec2(label.size().x + 30., 20.),
+        );
+        p.rect_filled(badge, 4, Color32::from_black_alpha(212));
+        icon.paint(p, badge.left_center() + vec2(11., 0.), 13., color);
+        p.galley(
+            badge.left_center() + vec2(21., -label.size().y / 2.),
+            label,
+            color,
+        );
+        let track = art.with_min_y(art.bottom() - 4.);
+        let fraction = (reward.current.min(reward.required) as f32) / reward.required as f32;
+        let fill = if reward.ready() || reward.claimed {
+            GREEN
+        } else {
+            TWITCH
+        };
+        p.rect_filled(track, 0, TWITCH_LINE);
+        p.rect_filled(
+            track.with_max_x(track.left() + track.width() * fraction),
+            0,
+            fill,
+        );
+    }
     let color = if r.hovered() { TWITCH_TEXT } else { WHITE };
     let text = widgets::line(
         ui,
@@ -558,14 +635,123 @@ fn poster(
     );
     p.rect_filled(pill, 11, Color32::from_rgb(41, 41, 46));
     p.galley(pill.center() - tag.size() / 2., tag, MUTED);
+    if !elided && reward.is_none() && game.ends.is_none() {
+        return r;
+    }
+    let mut hint = title.clone();
+    if let Some(reward) = reward {
+        hint.push_str(&format!(
+            "\n{} · {} из {} мин",
+            reward.name, reward.current, reward.required
+        ));
+    }
     if let Some(end) = game.ends {
-        r.on_hover_text(format!(
-            "{title}\nDrops до {}",
+        hint.push_str(&format!(
+            "\nDrops до {}",
             end.with_timezone(&Local).format("%d.%m.%Y %H:%M")
-        ))
-    } else if elided {
-        r.on_hover_text(title)
-    } else {
-        r
+        ));
+    }
+    r.on_hover_text(hint)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        campaign::{self, Window},
+        gui::probe::{Probe, labels},
+        search::Game,
+    };
+    use eframe::egui::{CentralPanel, Pos2};
+    use serde_json::json;
+
+    #[test]
+    fn both_shelves_show_inventory_progress_and_ignore_ended_days() {
+        let now = Utc::now();
+        let data = json!({"currentUser":{"inventory":{"dropCampaignsInProgress":[
+            {"id":"game1", "game":{"name":"Rust"},"timeBasedDrops":[
+                {"id":"current","requiredMinutesWatched":60,"self":{"currentMinutesWatched":25}},
+                {"id":"next","requiredMinutesWatched":120,"self":{"currentMinutesWatched":25}},
+                {"id":"old","endAt":now.to_rfc3339(),"requiredMinutesWatched":26,"self":{"currentMinutesWatched":25}}
+            ]},
+            {"id":"game2","game":{"slug":"dota-2"},"timeBasedDrops":[
+                {"id":"dota","requiredMinutesWatched":10,"self":{"isClaimed":true}}
+            ]},
+            {"id":"game3","game":{"name":"Earlier"},"status":"EXPIRED","timeBasedDrops":[
+                {"id":"old","requiredMinutesWatched":1}
+            ]}
+        ]}}});
+        let state = Snapshot {
+            game_rewards: campaign::inventory_progress(&data, now).into(),
+            ..Default::default()
+        };
+        assert_eq!(state.game_rewards.len(), 2);
+        assert_eq!(state.game_rewards["rust"].len(), 2);
+        assert!(cover_reward(&state, "unknown", now).is_none());
+        assert!(cover_reward(&state, "dota-2", now).unwrap().claimed);
+        let reward = cover_reward(&state, "rust", now);
+        assert_eq!(reward.unwrap().drop_id, "current");
+        for live in [false, true] {
+            let output = Probe::new(140., 240.).frame(vec![], |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    let game = DropGame {
+                        game: Game {
+                            name: "Rust".into(),
+                            slug: "rust".into(),
+                            cover_url: None,
+                        },
+                        ends: None,
+                    };
+                    let rect = Rect::from_min_size(Pos2::new(10., 10.), vec2(105., 140.));
+                    poster(
+                        ui,
+                        rect,
+                        &game,
+                        None,
+                        Poster {
+                            picked: true,
+                            live,
+                            compact: true,
+                            reward,
+                        },
+                    );
+                });
+            });
+            assert_eq!(labels(&output, "41%").len(), 1);
+        }
+    }
+
+    #[test]
+    fn current_session_claim_has_priority_and_cover_expires_on_time() {
+        let now = Utc::now();
+        let mut state = Snapshot {
+            running: true,
+            slug: "rust".into(),
+            rewards: vec![
+                Reward {
+                    required: 60,
+                    current: 60,
+                    claim_id: Some("id".into()),
+                    window: Window {
+                        end: Some(now),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Reward {
+                    required: 120,
+                    current: 30,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let before = now - chrono::TimeDelta::seconds(1);
+        assert!(cover_reward(&state, "rust", before).unwrap().ready());
+        state.rewards[0].claimed = true;
+        assert_eq!(cover_reward(&state, "rust", before).unwrap().current, 30);
+        state.rewards[0].claimed = false;
+        assert_eq!(cover_reward(&state, "rust", now).unwrap().current, 30);
+        assert!(cover_reward(&state, "dota", now).is_none());
     }
 }

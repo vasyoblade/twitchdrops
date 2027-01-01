@@ -431,9 +431,8 @@ fn received_days(inventory: &Value, details: &[Value], slug: &str, now: DateTime
     days.into_values().rev().collect()
 }
 
-pub fn catalogue(data: &Value, details: &[Value], slug: &str, now: DateTime<Utc>) -> Catalogue {
-    let inventory = &data["currentUser"]["inventory"];
-    let awarded = list(&inventory["gameEventDrops"])
+fn receipts(inventory: &Value) -> HashMap<&str, DateTime<Utc>> {
+    list(&inventory["gameEventDrops"])
         .iter()
         .filter_map(|v| {
             Some((
@@ -441,7 +440,36 @@ pub fn catalogue(data: &Value, details: &[Value], slug: &str, now: DateTime<Utc>
                 v["lastAwardedAt"].as_str()?.parse().ok()?,
             ))
         })
-        .collect();
+        .collect()
+}
+
+/// Reuse the inventory response for all posters, without looking up each game.
+/// No past days, future drops or image downloads are needed for this preview.
+pub fn inventory_progress(data: &Value, now: DateTime<Utc>) -> HashMap<String, Vec<Reward>> {
+    let inventory = &data["currentUser"]["inventory"];
+    let awarded = receipts(inventory);
+    let mut games = HashMap::<String, Vec<Reward>>::new();
+    for item in list(&inventory["dropCampaignsInProgress"]) {
+        let Some(name) = ["slug", "name", "displayName"]
+            .iter()
+            .filter_map(|key| item["game"][key].as_str())
+            .find(|name| !name.trim().is_empty())
+        else {
+            continue;
+        };
+        if within(item, now)
+            && let Some(c) = campaign(item, name, now, &awarded, None, &mut Vec::new())
+            && !c.rewards.is_empty()
+        {
+            games.entry(c.slug).or_default().extend(c.rewards);
+        }
+    }
+    games
+}
+
+pub fn catalogue(data: &Value, details: &[Value], slug: &str, now: DateTime<Utc>) -> Catalogue {
+    let inventory = &data["currentUser"]["inventory"];
+    let awarded = receipts(inventory);
     // Inventory is authoritative for progress. Preserve a campaign's detail
     // response separately so only matching drops may supply a missing ID.
     let current = list(&inventory["dropCampaignsInProgress"]);
