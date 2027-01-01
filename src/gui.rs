@@ -34,7 +34,10 @@ use icon::Icon;
 use thumbnails::Thumbnails;
 use window::Strip;
 
-const CATALOG_BG: Color32 = Color32::from_rgb(14, 14, 16);
+const TWITCH_BG: Color32 = Color32::from_rgb(14, 14, 16);
+const TWITCH_PANEL: Color32 = Color32::from_rgb(31, 31, 35);
+const TWITCH_LINE: Color32 = Color32::from_rgb(48, 48, 54);
+const TWITCH_TEXT: Color32 = Color32::from_rgb(191, 148, 255);
 const TWITCH: Color32 = Color32::from_rgb(145, 71, 255);
 const BG: Color32 = Color32::from_rgb(23, 23, 30);
 const SIDEBAR: Color32 = Color32::from_rgb(34, 34, 45);
@@ -406,8 +409,8 @@ impl View {
             self.page = Page::New;
         }
         let mut action = None;
-        let background = if signed_in && self.page == Page::New {
-            CATALOG_BG
+        let background = if signed_in && matches!(self.page, Page::New | Page::Session) {
+            TWITCH_BG
         } else {
             BG
         };
@@ -515,9 +518,10 @@ impl View {
         let mut action = None;
         if self.page == Page::Session {
             // Stay clear of the sidebar button and the window buttons.
+            let margin = ((area.width() - 780.) / 2.).max(24.);
             let left =
-                (area.left() + 24.).max(ui.ctx().content_rect().left() + strip.leading + 40.);
-            let right = bar.right() - (strip.trailing + 12.).max(24.);
+                (area.left() + margin).max(ui.ctx().content_rect().left() + strip.leading + 40.);
+            let right = bar.right() - (strip.trailing + 12.).max(margin);
             let y = bar.top() + strip.center;
             let bar = Rect::from_min_max(pos2(left, y - 16.), pos2(right, y + 16.));
             action = widgets::inside(ui, bar, widgets::from_right(), |ui| {
@@ -1196,7 +1200,7 @@ mod tests {
             (Snapshot::default(), &["Получить код входа"]),
             (
                 active,
-                &["example_channel", "Идёт фарм", "ещё 45 мин", "25%"],
+                &["example_channel", "Идёт фарм", "В ЭФИРЕ", "ещё 45 мин"],
             ),
         ] {
             let mut probe = Probe::new(780., 600.);
@@ -1207,6 +1211,10 @@ mod tests {
                 assert!(view.show(ctx, &state).is_none());
             });
             assert!(output.platform_output.commands.is_empty());
+            if state.running {
+                // Both the channel summary and the reward tile show progress.
+                assert_eq!(labels(&output, "25%").len(), 2);
+            }
             for label in expected {
                 assert_eq!(labels(&output, label).len(), 1, "{label}");
             }

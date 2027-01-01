@@ -20,15 +20,9 @@ jobs:
     timeout-minutes: 10
     concurrency: drops-publish
     permissions:
+      actions: read
       contents: write
     steps:
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          name: windows-x64
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7.0.0
-        with:
-          name: macos-release
-
       - name: Verify and publish both platforms together
         shell: bash
         env:
@@ -36,6 +30,24 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
+          # Verify each archive against this run's metadata before extracting it.
+          api="repos/$GH_REPO/actions"
+          gh api "$api/runs/$GITHUB_RUN_ID/artifacts" > artifacts.json
+          fetch_build() {
+            local name=$1 id digest file
+            shift
+            read -r id digest < <(jq -r --arg name "$name" \
+              '.artifacts[] | select(.name == $name and .expired == false) | [.id, .digest] | @tsv' artifacts.json)
+            [[ "$id" =~ ^[0-9]+$ && "$digest" =~ ^sha256:[0-9a-f]{64}$ ]]
+            gh api "$api/artifacts/$id/zip" > "$name.zip"
+            echo "${digest#sha256:}  $name.zip" | sha256sum --check -
+            for file in "$@"; do
+              unzip -p "$name.zip" "$file" > "$file"
+              unzip -p "$name.zip" "$file.sha256" > "$file.sha256"
+            done
+          }
+          fetch_build windows-x64 Drops-Setup.exe Drops.exe
+          fetch_build macos-release Drops-macOS-universal.dmg Drops-macOS-universal.zip
           tag="$GITHUB_REF_NAME"
           files=()
           for file in Drops-Setup.exe Drops.exe Drops-macOS-universal.dmg Drops-macOS-universal.zip; do

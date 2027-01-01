@@ -3,12 +3,13 @@ use std::time::{Duration, Instant};
 
 use chrono::Local;
 use eframe::egui::{
-    Align2, Color32, CursorIcon, FontId, Key, Rect, Response, Sense, Shape, Stroke, StrokeKind, Ui,
-    Vec2, WidgetInfo, WidgetType, pos2, vec2,
+    Align2, Color32, CursorIcon, FontId, Key, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2,
+    WidgetInfo, WidgetType, pos2, vec2,
 };
 
 use super::{
-    CORAL, Command, Icon, LILAC, MUTED, Page, Snapshot, TWITCH, View, WHITE, heading_font,
+    CORAL, Command, Icon, LILAC, MUTED, Page, Snapshot, TWITCH, TWITCH_LINE, TWITCH_TEXT, View,
+    WHITE, heading_font,
     icon::chevron,
     text,
     widgets::{self, Tone},
@@ -17,8 +18,6 @@ use crate::twitch::DropGame;
 
 const COLUMNS: usize = 4;
 const GAP: f32 = 13.;
-const ACCENT: Color32 = Color32::from_rgb(191, 148, 255);
-const RULE: Color32 = Color32::from_rgb(48, 48, 54);
 
 pub(super) fn width(height: f32) -> f32 {
     // Keep the launch controls visible even on a wide, low window.
@@ -67,7 +66,11 @@ impl Catalog {
             Sense::hover(),
         );
         let p = ui.painter().clone();
-        p.hline(bar.x_range(), bar.bottom() - 0.5, Stroke::new(1., RULE));
+        p.hline(
+            bar.x_range(),
+            bar.bottom() - 0.5,
+            Stroke::new(1.0_f32, TWITCH_LINE),
+        );
         let mut x = bar.left();
         for (recent, name) in [(false, "Игры с Drops"), (true, "Недавние")] {
             let active = self.recent == recent;
@@ -82,13 +85,13 @@ impl Catalog {
                 .on_hover_cursor(CursorIcon::PointingHand);
             tab.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, active, name));
             let color = if active || tab.hovered() || tab.has_focus() {
-                ACCENT
+                TWITCH_TEXT
             } else {
                 WHITE
             };
             p.galley(pos2(x, bar.top() + 3.), title, color);
             if active {
-                p.rect_filled(rect.with_min_y(bar.bottom() - 3.), 0, ACCENT);
+                p.rect_filled(rect.with_min_y(bar.bottom() - 3.), 0, TWITCH_TEXT);
             }
             if tab.clicked() && !active {
                 if recent {
@@ -143,7 +146,7 @@ fn arrow(ui: &mut Ui, back: bool, enabled: bool) -> bool {
         response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, enabled, hint));
         let active = response.hovered() || response.has_focus();
         if active {
-            ui.painter().rect_filled(rect, 6, RULE);
+            ui.painter().rect_filled(rect, 6, TWITCH_LINE);
         }
         chevron(
             ui.painter(),
@@ -288,7 +291,7 @@ impl View {
         ui.add_space(if compact { 15. } else { 27. });
         let y = ui.cursor().top();
         ui.painter()
-            .hline(shelf.x_range(), y, Stroke::new(1., RULE));
+            .hline(shelf.x_range(), y, Stroke::new(1.0_f32, TWITCH_LINE));
         ui.add_space(if compact { 12. } else { 21. });
         let result = self.controls(ui, state, submit);
         ui.add_space(if compact { 10. } else { 18. });
@@ -325,7 +328,7 @@ impl View {
         let clicked = widgets::inside(ui, area, widgets::from_right(), |ui| {
             ui.add_enabled_ui(ready, |ui| {
                 let icon = (!open).then_some(Icon::Play);
-                widgets::button(ui, Tone::Start, icon, label, vec2(157., 39.))
+                widgets::button(ui, Tone::Twitch, icon, label, vec2(157., 39.))
                     .on_disabled_hover_text(if state.claiming {
                         "Дождитесь, пока Twitch выдаст награды"
                     } else {
@@ -382,7 +385,7 @@ impl View {
         };
         ui.horizontal(|ui| {
             let (space, _) = ui.allocate_exact_size(Vec2::splat(16.), Sense::hover());
-            Icon::Gift.paint(ui.painter(), space.center(), 16., ACCENT);
+            Icon::Gift.paint(ui.painter(), space.center(), 16., TWITCH_TEXT);
             ui.label(text(hint, 13., MUTED));
         });
         if !self.catalog.recent
@@ -416,9 +419,9 @@ fn toggle(ui: &mut Ui, area: Rect, label: &str, on: &mut bool) -> Response {
     let color = if response.hovered() || response.has_focus() {
         WHITE
     } else {
-        MUTED.lerp_to_gamma(ACCENT, t)
+        MUTED.lerp_to_gamma(TWITCH_TEXT, t)
     };
-    p.rect_stroke(track, 10, Stroke::new(2., color), StrokeKind::Inside);
+    p.rect_stroke(track, 10, Stroke::new(2.0_f32, color), StrokeKind::Inside);
     if t > 0.5 {
         Icon::Check.paint(p, track.left_center() + vec2(10., 0.), 12., color);
     }
@@ -461,7 +464,7 @@ fn empty(ui: &mut Ui, area: Rect, state: &Snapshot, recent: bool) {
     };
     let center = area.center();
     let p = ui.painter();
-    Icon::Gamepad.paint(p, center - vec2(0., 37.), 36., ACCENT);
+    Icon::Gamepad.paint(p, center - vec2(0., 37.), 36., TWITCH_TEXT);
     p.text(
         center,
         Align2::CENTER_CENTER,
@@ -484,7 +487,7 @@ fn empty(ui: &mut Ui, area: Rect, state: &Snapshot, recent: bool) {
             eframe::egui::Layout::centered_and_justified(eframe::egui::Direction::LeftToRight),
             |ui| {
                 ui.hyperlink_to(
-                    text("Кампании Twitch ↗", 13., ACCENT),
+                    text("Кампании Twitch ↗", 13., TWITCH_TEXT),
                     "https://www.twitch.tv/drops/campaigns",
                 );
             },
@@ -513,27 +516,16 @@ fn poster(
     r.widget_info(|| WidgetInfo::selected(WidgetType::Button, true, picked, title));
     let p = ui.painter();
     let raised = picked || r.hovered() || r.has_focus();
-    let distance = if raised { 5. } else { 0. };
-    let art = cover.translate(vec2(distance, -distance));
-    if raised {
-        p.add(Shape::convex_polygon(
-            vec![
-                cover.left_top(),
-                art.left_top(),
-                art.right_top(),
-                art.right_bottom(),
-                cover.right_bottom(),
-                cover.left_bottom(),
-            ],
-            TWITCH,
-            Stroke::NONE,
-        ));
-    }
+    let art = if raised {
+        widgets::lift(ui, cover, 5.)
+    } else {
+        cover
+    };
     widgets::cover(ui, art, texture, title, 0);
     p.rect_stroke(
         art,
         0,
-        Stroke::new(1., Color32::from_white_alpha(22)),
+        Stroke::new(1.0_f32, Color32::from_white_alpha(22)),
         StrokeKind::Inside,
     );
     if picked {
@@ -541,7 +533,7 @@ fn poster(
         p.rect_filled(check, 4, TWITCH);
         Icon::Check.paint(p, check.center(), 16., Color32::WHITE);
     }
-    let color = if r.hovered() { ACCENT } else { WHITE };
+    let color = if r.hovered() { TWITCH_TEXT } else { WHITE };
     let text = widgets::line(
         ui,
         title,

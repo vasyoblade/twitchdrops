@@ -36,20 +36,20 @@ pub(super) fn inside<R>(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tone {
     Primary,
-    Start,
+    Twitch,
     Quiet,
     Danger,
-    Good,
+    Stop,
 }
 
 impl Tone {
     fn colors(self) -> (Color32, Color32) {
         match self {
-            Self::Start => (super::TWITCH, Color32::WHITE),
+            Self::Twitch => (super::TWITCH, Color32::WHITE),
             Self::Primary => (VIOLET, Color32::WHITE),
             Self::Quiet => (RAISED, WHITE),
             Self::Danger => (BG.lerp_to_gamma(CORAL, 0.16), CORAL),
-            Self::Good => (GREEN, BG),
+            Self::Stop => (super::TWITCH_LINE, WHITE),
         }
     }
 }
@@ -82,7 +82,7 @@ pub(super) fn button(
     } else {
         0.
     };
-    let radius = if tone == Tone::Start {
+    let radius = if matches!(tone, Tone::Twitch | Tone::Stop) {
         6
     } else if small {
         8
@@ -102,7 +102,12 @@ pub(super) fn button(
     let left = rect.center().x - content / 2.;
     if let Some(icon) = icon {
         let center = Pos2::new(left + glyph / 2., rect.center().y);
-        icon.paint(p, center, glyph, color);
+        icon.paint(
+            p,
+            center,
+            glyph,
+            if tone == Tone::Stop { CORAL } else { color },
+        );
     }
     let origin = Pos2::new(left + lead, rect.center().y - galley.size().y / 2.);
     p.galley(origin, galley, color);
@@ -246,6 +251,24 @@ pub(super) fn glow(ui: &Ui, center: Pos2, radius: f32, color: Color32) {
     let top = ui.ctx().content_rect().top();
     painter.set_clip_rect(painter.clip_rect().with_min_y(top));
     painter.add(mesh);
+}
+
+/// The offset purple edge used on selected covers and claimable rewards.
+pub(super) fn lift(ui: &Ui, rect: Rect, distance: f32) -> Rect {
+    let art = rect.translate(vec2(distance, -distance));
+    ui.painter().add(eframe::egui::Shape::convex_polygon(
+        vec![
+            rect.left_top(),
+            art.left_top(),
+            art.right_top(),
+            art.right_bottom(),
+            rect.right_bottom(),
+            rect.left_bottom(),
+        ],
+        super::TWITCH,
+        Stroke::NONE,
+    ));
+    art
 }
 
 /// Box art, or the first letter of the game until the art is there.

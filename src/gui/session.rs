@@ -7,8 +7,8 @@ use eframe::egui::{
 };
 
 use super::{
-    CORAL, Command, FAINT, GREEN, Icon, LILAC, LINE, MUTED, Snapshot, VIOLET, View, WHITE,
-    check_times, heading_font, rewards, text, traffic,
+    CORAL, Command, FAINT, GREEN, Icon, LILAC, MUTED, Snapshot, TWITCH, TWITCH_LINE, TWITCH_TEXT,
+    View, WHITE, check_times, heading_font, rewards, text, traffic,
     widgets::{self, Tone, line},
 };
 use crate::engine::Reward;
@@ -71,7 +71,7 @@ impl View {
         let mut action = None;
         let size = vec2(0., 30.);
         if state.running {
-            if widgets::button(ui, Tone::Danger, Some(Icon::Stop), "Остановить", size).clicked()
+            if widgets::button(ui, Tone::Stop, Some(Icon::Stop), "Остановить", size).clicked()
             {
                 action = Some(Command::Stop);
             }
@@ -79,7 +79,7 @@ impl View {
             let enabled = !state.busy && !state.claiming;
             ui.add_enabled_ui(enabled, |ui| {
                 let label = "Продолжить";
-                if widgets::button(ui, Tone::Primary, Some(Icon::Play), label, size).clicked()
+                if widgets::button(ui, Tone::Twitch, Some(Icon::Play), label, size).clicked()
                     && let Some(game) = self.active.as_deref().and_then(|slug| self.games.get(slug))
                 {
                     self.category.select(game.into());
@@ -89,22 +89,22 @@ impl View {
         }
         ui.with_layout(widgets::from_left(), |ui| {
             let (label, color) = badge(state);
-            let pill = ui
+            let status = ui
                 .painter()
                 .layout_no_wrap(label.to_owned(), heading_font(12.), color);
-            let room = ui.available_width() - pill.size().x - 40.;
-            let name = line(ui, self.game_name(state), heading_font(15.), WHITE, room);
+            let room = ui.available_width() - status.size().x - 40.;
+            let name = line(ui, self.game_name(state), heading_font(16.), WHITE, room);
             let (rect, title) = ui.allocate_exact_size(name.size(), Sense::hover());
             if name.elided {
                 title.on_hover_text(self.game_name(state));
             }
             ui.painter().galley(rect.min, name, WHITE);
-            let (rect, _) = ui.allocate_exact_size(vec2(pill.size().x + 27., 22.), Sense::hover());
+            let (rect, _) =
+                ui.allocate_exact_size(vec2(status.size().x + 27., 22.), Sense::hover());
             let p = ui.painter();
-            p.rect_filled(rect, 11, color.gamma_multiply(0.13));
             p.circle_filled(rect.left_center() + vec2(11., 0.), 3., color);
-            let origin = rect.left_center() + vec2(19., -pill.size().y / 2.);
-            p.galley(origin, pill, color);
+            let origin = rect.left_center() + vec2(19., -status.size().y / 2.);
+            p.galley(origin, status, color);
         });
         action
     }
@@ -115,22 +115,27 @@ impl View {
             super::alert(ui, error);
             ui.add_space(4.);
         }
-        let mut action = None;
-        widgets::card(0).show(ui, |ui| {
-            ui.spacing_mut().item_spacing.y = 0.;
-            self.now(ui, state);
-            if state.updated.is_some() {
-                action = self.checks(ui, state);
-            }
-        });
+        self.now(ui, state);
+        let action = if state.updated.is_some() {
+            self.checks(ui, state)
+        } else {
+            None
+        };
+        let y = ui.cursor().top();
+        ui.painter().hline(
+            ui.max_rect().x_range(),
+            y,
+            Stroke::new(1.0_f32, TWITCH_LINE),
+        );
         ui.add_space(18.);
         rewards::show(ui, state, &mut self.thumbnails).or(action)
     }
 
     fn now(&mut self, ui: &mut Ui, state: &Snapshot) {
-        let size = vec2(ui.available_width(), COVER.y + 28.);
+        let size = vec2(ui.available_width(), COVER.y + 10.);
         let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
-        let art = Rect::from_min_size(rect.min + Vec2::splat(14.), COVER);
+        let base = Rect::from_min_size(rect.min + vec2(0., 10.), COVER);
+        let art = widgets::lift(ui, base, 4.);
         let name = self.game_name(state).to_owned();
         let cover = self
             .active
@@ -138,16 +143,28 @@ impl View {
             .and_then(|slug| self.games.get(slug))
             .and_then(|game| game.cover.as_deref());
         let texture = self.thumbnails.cover(cover, true);
-        widgets::cover(ui, art, texture.as_ref(), &name, 8);
+        widgets::cover(ui, art, texture.as_ref(), &name, 0);
+        if state.running && state.channel.is_some() {
+            let live = Rect::from_min_size(art.min + Vec2::splat(5.), vec2(59., 17.));
+            ui.painter()
+                .rect_filled(live, 3, Color32::from_rgb(213, 0, 0));
+            ui.painter().text(
+                live.center(),
+                Align2::CENTER_CENTER,
+                "В ЭФИРЕ",
+                heading_font(10.5),
+                Color32::WHITE,
+            );
+        }
 
         let left = art.right() + 18.;
-        let right = rect.right() - 18.;
+        let right = rect.right();
         let viewers = state.channel.is_some().then(|| {
             ui.painter()
                 .layout_no_wrap(grouped(state.viewers), FontId::proportional(13.), MUTED)
         });
         let taken = viewers.as_ref().map_or(0., |v| v.size().x + 34.);
-        let top = art.top() + 3.;
+        let top = art.top() - 1.;
         let heading = state.channel.as_deref().unwrap_or(if !state.running {
             "Фарм остановлен"
         } else if state.updated.is_none() {
@@ -161,7 +178,7 @@ impl View {
         let heading = line(
             ui,
             heading,
-            heading_font(18.),
+            heading_font(21.),
             WHITE,
             right - left - taken - icon,
         );
@@ -172,9 +189,9 @@ impl View {
                 .on_hover_cursor(CursorIcon::PointingHand);
             link.widget_info(|| WidgetInfo::labeled(WidgetType::Link, true, login));
             let color = if link.hovered() || link.has_focus() {
-                WHITE
+                TWITCH_TEXT
             } else {
-                FAINT
+                MUTED
             };
             let at = pos2(spot.right() - 7., spot.center().y + 1.);
             Icon::External.paint(ui.painter(), at, 13., color);
@@ -187,7 +204,7 @@ impl View {
         if let Some(viewers) = viewers {
             let y = spot.center().y;
             let at = pos2(right - viewers.size().x, y - viewers.size().y / 2.);
-            Icon::Eye.paint(ui.painter(), pos2(at.x - 14., y), 16., FAINT);
+            Icon::Eye.paint(ui.painter(), pos2(at.x - 14., y), 16., CORAL);
             let hint = Rect::from_min_max(at - vec2(24., 0.), at + viewers.size());
             ui.painter().galley(at, viewers, MUTED);
             ui.interact(hint, ui.id().with("viewers"), Sense::hover())
@@ -195,9 +212,10 @@ impl View {
         }
 
         // Two lines at most. The bottom of the card belongs to the progress.
+        let reserve = if state.rewards.is_empty() { 0. } else { 33. };
         let status = Rect::from_min_max(
             pos2(left, spot.bottom() + 4.),
-            pos2(right, art.bottom() - 30.),
+            pos2(right, art.bottom() - reserve),
         );
         widgets::inside(ui, status, Layout::top_down(Align::Min), |ui| {
             ui.shrink_clip_rect(status.expand(1.));
@@ -230,14 +248,25 @@ impl View {
                 Align2::RIGHT_BOTTOM,
                 f32::INFINITY,
             );
-            above(
+            let available = track.width() - taken - 14.;
+            let name_width = above(
                 &reward.name,
                 WHITE,
                 Align2::LEFT_BOTTOM,
-                track.width() - taken - 14.,
+                (available - 47.).max(1.),
             );
+            let percent = rewards::percent(reward);
+            if name_width + 47. <= available {
+                ui.painter().text(
+                    track.left_top() + vec2(name_width + 10., -6.),
+                    Align2::LEFT_BOTTOM,
+                    percent,
+                    heading_font(12.5),
+                    TWITCH_TEXT,
+                );
+            }
             let fraction = reward.current as f32 / reward.required as f32;
-            widgets::progress(ui, track, fraction, VIOLET.lerp_to_gamma(LILAC, 0.45));
+            widgets::progress(ui, track, fraction, TWITCH);
         } else if !state.rewards.is_empty() {
             let ready = state.rewards.iter().any(|r| !r.claimed);
             let label = if ready {
@@ -254,9 +283,7 @@ impl View {
     fn checks(&mut self, ui: &mut Ui, state: &Snapshot) -> Option<Command> {
         let mut action = None;
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), 40.), Sense::hover());
-        ui.painter()
-            .hline(rect.x_range(), rect.top(), Stroke::new(1.0_f32, LINE));
-        let row = Rect::from_min_max(rect.min + vec2(14., 0.), rect.max - vec2(18., 0.));
+        let row = rect;
         let y = row.center().y;
         let font = || FontId::proportional(12.5);
 
@@ -277,14 +304,17 @@ impl View {
         let now = SystemTime::now();
         let (last, next) = check_times(state, now);
         let last = format!("Проверено {last}");
-        let full = next.map(|next| format!("{last}, следующая проверка {next}"));
+        let full = next
+            .as_ref()
+            .map(|next| format!("{last}  ·  следующая проверка {next}"));
         let left = row.left() + 22.;
         Icon::Clock.paint(ui.painter(), pos2(row.left() + 8., y), 15., FAINT);
         let room = start - left - 62.;
         let mut label = line(ui, full.as_ref().unwrap_or(&last), font(), MUTED, room);
         if label.elided {
-            // A narrow window keeps the second half for the hint.
-            label = line(ui, &last, font(), MUTED, room);
+            // Keep both timers visible when the window is narrow.
+            let short = next.map_or_else(|| last.clone(), |next| format!("{last}  ·  {next}"));
+            label = line(ui, &short, font(), MUTED, room);
             let spot = Rect::from_min_max(
                 pos2(row.left(), rect.top()),
                 pos2(left + label.size().x, rect.bottom()),

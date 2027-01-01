@@ -3,8 +3,8 @@ use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Local, Utc};
 use eframe::egui::{
-    Align, Align2, Color32, CursorIcon, FontId, Image, Rect, Response, Sense, Spinner, Stroke,
-    StrokeKind, TextureHandle, Ui, Vec2, WidgetInfo, WidgetType,
+    Align2, Color32, CursorIcon, FontId, Image, Rect, Response, Sense, Spinner, Stroke, StrokeKind,
+    TextureHandle, Ui, Vec2, WidgetInfo, WidgetType,
     collapsing_header::CollapsingState,
     pos2,
     text::{LayoutJob, TextWrapping},
@@ -12,8 +12,8 @@ use eframe::egui::{
 };
 
 use super::{
-    BG, BORDER, CORAL, FAINT, GREEN, LILAC, LINE, MUTED, PANEL, RAISED, Thumbnails, VIOLET, WHITE,
-    heading_font,
+    CORAL, FAINT, GREEN, LILAC, MUTED, TWITCH, TWITCH_LINE, TWITCH_PANEL, TWITCH_TEXT, Thumbnails,
+    WHITE, heading_font,
     icon::{Icon, chevron},
     text, title,
     widgets::{self, Tone, line},
@@ -22,9 +22,11 @@ use crate::campaign::{Day, Period, Window};
 use crate::engine::{Command, Reward, Snapshot};
 
 // The narrowest tile. Wider windows stretch it before adding another column.
-const TILE: Vec2 = vec2(144., 180.);
-const GAP: f32 = 10.;
+const TILE: Vec2 = vec2(144., 154.);
+const GAP: f32 = 13.;
 const ART: f32 = 74.;
+const PICTURE: f32 = 86.;
+const SURFACE: Color32 = Color32::from_rgb(24, 24, 27);
 const CAMPAIGNS: &str = "https://www.twitch.tv/drops/campaigns";
 
 pub(super) fn show(ui: &mut Ui, state: &Snapshot, thumbnails: &mut Thumbnails) -> Option<Command> {
@@ -93,10 +95,10 @@ pub(super) fn show(ui: &mut Ui, state: &Snapshot, thumbnails: &mut Thumbnails) -
 
 fn heading(ui: &mut Ui, state: &Snapshot) -> Option<Command> {
     let mut action = None;
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.), Sense::hover());
+    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.), Sense::hover());
     let name = ui
         .painter()
-        .layout_no_wrap("Награды".into(), heading_font(18.), WHITE);
+        .layout_no_wrap("Награды".into(), heading_font(22.), WHITE);
     let count = pos2(row.left() + name.size().x + 10., row.center().y + 1.);
     ui.painter().galley(
         row.left_center() - vec2(0., name.size().y / 2.),
@@ -105,13 +107,18 @@ fn heading(ui: &mut Ui, state: &Snapshot) -> Option<Command> {
     );
     if !state.rewards.is_empty() {
         let claimed = state.rewards.iter().filter(|r| r.claimed).count();
-        ui.painter().text(
-            count,
-            Align2::LEFT_CENTER,
+        let label = ui.painter().layout_no_wrap(
             format!("{claimed} из {}", state.rewards.len()),
-            FontId::proportional(13.),
-            FAINT,
+            heading_font(12.),
+            MUTED,
         );
+        let badge = Rect::from_center_size(
+            count + vec2(label.size().x / 2. + 9., 0.),
+            vec2(label.size().x + 18., 22.),
+        );
+        ui.painter().rect_filled(badge, 11, TWITCH_PANEL);
+        ui.painter()
+            .galley(badge.center() - label.size() / 2., label, MUTED);
     }
     widgets::inside(ui, row, widgets::from_right(), |ui| {
         if state.claiming {
@@ -119,9 +126,15 @@ fn heading(ui: &mut Ui, state: &Snapshot) -> Option<Command> {
             ui.add(Spinner::new().size(17.).color(LILAC));
         } else if state.ready_ids().next().is_some() {
             ui.add_enabled_ui(!state.busy, |ui| {
-                if widgets::button(ui, Tone::Good, None, "Забрать всё", vec2(0., 30.))
-                    .on_hover_text("Все готовые награды этой игры, включая прошлые дни")
-                    .clicked()
+                if widgets::button(
+                    ui,
+                    Tone::Twitch,
+                    Some(Icon::Gift),
+                    "Забрать всё",
+                    vec2(0., 31.),
+                )
+                .on_hover_text("Все готовые награды этой игры, включая прошлые дни")
+                .clicked()
                 {
                     action = Some(Command::ClaimAllDays);
                 }
@@ -150,24 +163,25 @@ fn placeholders(ui: &mut Ui) {
         let left = rect.left() + i as f32 * (width + GAP);
         let cell = Rect::from_min_size(pos2(left, rect.top()), vec2(width, TILE.y));
         let p = ui.painter();
-        p.rect_filled(cell, 14, PANEL.gamma_multiply(fade));
-        let art = Rect::from_center_size(cell.center() - vec2(0., 32.), Vec2::splat(ART));
-        p.rect_filled(art, 12, RAISED.gamma_multiply(fade));
-        for (y, width) in [(28., 0.62), (66., 0.8)] {
-            let bar = vec2(cell.width() * width, 8.);
-            let bar = Rect::from_center_size(cell.center() + vec2(0., y), bar);
-            p.rect_filled(bar, 4, RAISED.gamma_multiply(fade));
+        let art = cell.with_max_y(cell.top() + PICTURE);
+        p.rect_filled(art, 0, TWITCH_PANEL.gamma_multiply(fade));
+        for (y, width) in [(12., 0.65), (36., 0.45)] {
+            let bar = Rect::from_min_size(
+                art.left_bottom() + vec2(0., y),
+                vec2(cell.width() * width, 9.),
+            );
+            p.rect_filled(bar, 3, TWITCH_LINE.gamma_multiply(fade));
         }
     }
 }
 
 fn empty(ui: &mut Ui, state: &Snapshot) {
-    widgets::card(24).show(ui, |ui| {
+    eframe::egui::Frame::new().inner_margin(24).show(ui, |ui| {
         ui.take_available_width();
         ui.vertical_centered(|ui| {
             let (rect, _) = ui.allocate_exact_size(Vec2::splat(44.), Sense::hover());
             let p = ui.painter();
-            p.rect_filled(rect, 13, PANEL.lerp_to_gamma(VIOLET, 0.2));
+            p.rect_filled(rect, 6, TWITCH_PANEL.lerp_to_gamma(TWITCH, 0.15));
             Icon::Gift.paint(p, rect.center(), 24., LILAC);
             ui.add_space(4.);
             ui.label(text(
@@ -201,10 +215,10 @@ fn section(ui: &mut Ui, name: &str, right: impl FnOnce(&mut Ui)) {
 
 /// The name of a campaign on the left and its deadline on the right.
 fn campaign(ui: &mut Ui, name: &str, dates: &str) {
-    let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 22.), Sense::hover());
+    let (row, response) = ui.allocate_exact_size(vec2(ui.available_width(), 26.), Sense::hover());
     let dates = line(ui, dates, FontId::proportional(12.5), FAINT, f32::INFINITY);
     let room = row.width() - dates.size().x - 14.;
-    let label = line(ui, name, FontId::proportional(13.5), MUTED, room);
+    let label = line(ui, name, heading_font(14.), TWITCH_TEXT, room);
     let y = row.center().y;
     if label.elided {
         response.on_hover_text(name);
@@ -212,7 +226,7 @@ fn campaign(ui: &mut Ui, name: &str, dates: &str) {
     let right = pos2(row.right() - dates.size().x, y - dates.size().y / 2.);
     let left = pos2(row.left(), y - label.size().y / 2.);
     ui.painter().galley(right, dates, FAINT);
-    ui.painter().galley(left, label, MUTED);
+    ui.painter().galley(left, label, TWITCH_TEXT);
 }
 
 fn moment(at: DateTime<Local>, now: DateTime<Local>) -> String {
@@ -270,84 +284,92 @@ fn day(ui: &mut Ui, day: &Day, state: &Snapshot, thumbnails: &mut Thumbnails) ->
     let mut open = CollapsingState::load_with_default_open(ui.ctx(), id, false);
     let loading = state.loading_day.as_deref() == Some(window.campaign_id.as_str());
     let mut action = None;
-    widgets::card(0).show(ui, |ui| {
-        ui.spacing_mut().item_spacing.y = 0.;
-        let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 54.));
-        let response = ui
-            .interact(rect, id, Sense::click())
-            .on_hover_cursor(CursorIcon::PointingHand);
-        response.widget_info(|| WidgetInfo::labeled(WidgetType::CollapsingHeader, true, campaign));
-        if response.clicked() {
-            open.toggle(ui);
-            if open.is_open() && period.needs_preview(rewards) && !loading {
-                action = Some(Command::Preview(window.campaign_id.clone()));
+    eframe::egui::Frame::new()
+        .fill(SURFACE)
+        .corner_radius(6)
+        .show(ui, |ui| {
+            ui.spacing_mut().item_spacing.y = 0.;
+            let (_, rect) = ui.allocate_space(vec2(ui.available_width(), 54.));
+            let response = ui
+                .interact(rect, id, Sense::click())
+                .on_hover_cursor(CursorIcon::PointingHand);
+            response
+                .widget_info(|| WidgetInfo::labeled(WidgetType::CollapsingHeader, true, campaign));
+            if response.clicked() {
+                open.toggle(ui);
+                if open.is_open() && period.needs_preview(rewards) && !loading {
+                    action = Some(Command::Preview(window.campaign_id.clone()));
+                }
             }
-        }
-        let hover = response.hovered() || response.has_focus();
-        let (label, color) = summary(*period, rewards);
-        let p = ui.painter();
-        let turn = 0.25 * open.openness(ui.ctx());
-        let arrow = if hover { WHITE } else { FAINT };
-        chevron(p, rect.left_center() + vec2(20., 0.), turn, arrow);
-        let label = p.layout_no_wrap(label, FontId::proportional(12.5), color);
-        let end = rect.right() - 16. - label.size().x;
-        p.galley(
-            pos2(end, rect.center().y - label.size().y / 2.),
-            label,
-            color,
-        );
-
-        let left = rect.left() + 36.;
-        let dates = dates(window);
-        let room = end - left - 12.;
-        let name = line(ui, campaign, heading_font(13.5), WHITE, room);
-        let dates = line(ui, &dates, FontId::proportional(12.), FAINT, room);
-        let full = name.elided || dates.elided;
-        let height = name.size().y
-            + if dates.is_empty() {
-                0.
+            let hover = response.hovered() || response.has_focus();
+            let (label, color) = summary(*period, rewards);
+            let p = ui.painter();
+            let turn = 0.25 * open.openness(ui.ctx());
+            let arrow = if hover || open.is_open() {
+                TWITCH_TEXT
             } else {
-                dates.size().y + 2.
+                MUTED
             };
-        let top = rect.center().y - height / 2.;
-        let below = top + name.size().y + 2.;
-        ui.painter().galley(pos2(left, top), name, WHITE);
-        ui.painter().galley(pos2(left, below), dates, FAINT);
-        if full {
-            response.on_hover_text(format!("{campaign}\n{}", self::dates(window)));
-        }
+            chevron(p, rect.left_center() + vec2(20., 0.), turn, arrow);
+            let label = p.layout_no_wrap(label, FontId::proportional(12.5), color);
+            let end = rect.right() - 16. - label.size().x;
+            p.galley(
+                pos2(end, rect.center().y - label.size().y / 2.),
+                label,
+                color,
+            );
 
-        let body = |ui: &mut Ui| {
-            eframe::egui::Frame::new()
-                .inner_margin(eframe::egui::Margin {
-                    left: 12,
-                    right: 12,
-                    top: 2,
-                    bottom: 12,
-                })
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 8.;
-                    if loading || action.is_some() {
-                        ui.horizontal(|ui| {
-                            ui.add(Spinner::new().size(17.).color(LILAC));
-                            ui.label(text("Загружаю награды…", 13., MUTED));
-                        });
-                    } else if rewards.is_empty() {
-                        ui.label(text(
+            let left = rect.left() + 36.;
+            let dates = dates(window);
+            let room = end - left - 12.;
+            let name = line(ui, campaign, heading_font(13.5), WHITE, room);
+            let dates = line(ui, &dates, FontId::proportional(12.), FAINT, room);
+            let full = name.elided || dates.elided;
+            let height = name.size().y
+                + if dates.is_empty() {
+                    0.
+                } else {
+                    dates.size().y + 2.
+                };
+            let top = rect.center().y - height / 2.;
+            let below = top + name.size().y + 2.;
+            ui.painter().galley(pos2(left, top), name, WHITE);
+            ui.painter().galley(pos2(left, below), dates, FAINT);
+            if full {
+                response.on_hover_text(format!("{campaign}\n{}", self::dates(window)));
+            }
+
+            let body = |ui: &mut Ui| {
+                eframe::egui::Frame::new()
+                    .inner_margin(eframe::egui::Margin {
+                        left: 12,
+                        right: 12,
+                        top: 2,
+                        bottom: 12,
+                    })
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.;
+                        if loading || action.is_some() {
+                            ui.horizontal(|ui| {
+                                ui.add(Spinner::new().size(17.).color(LILAC));
+                                ui.label(text("Загружаю награды…", 13., MUTED));
+                            });
+                        } else if rewards.is_empty() {
+                            ui.label(text(
                             "Не удалось загрузить награды. Откройте день ещё раз, чтобы повторить.",
                             13.,
                             MUTED,
                         ));
-                    }
-                    grid(ui, rewards, *period, state, thumbnails)
-                })
-                .inner
-        };
-        let claim = open
-            .show_body_unindented(ui, body)
-            .and_then(|body| body.inner);
-        action = claim.or(action.take());
-    });
+                        }
+                        grid(ui, rewards, *period, state, thumbnails)
+                    })
+                    .inner
+            };
+            let claim = open
+                .show_body_unindented(ui, body)
+                .and_then(|body| body.inner);
+            action = claim.or(action.take());
+        });
     action
 }
 
@@ -380,14 +402,20 @@ fn grid(
         return None;
     }
     let (columns, width) = columns(ui.available_width());
+    // Short titles can share a tighter grid. Reserve a second line for the
+    // whole campaign when needed so the claim buttons stay aligned.
+    let multiline = rewards.iter().any(|r| {
+        r.name.contains('\n') || line(ui, &r.name, heading_font(13.5), WHITE, width).elided
+    });
+    let height = if multiline { TILE.y } else { TILE.y - 13. };
     let rows = rewards.len().div_ceil(columns) as f32;
-    let size = vec2(ui.available_width(), rows * (TILE.y + GAP) - GAP);
+    let size = vec2(ui.available_width(), rows * (height + GAP) - GAP);
     let (rect, area) = ui.allocate_exact_size(size, Sense::hover());
     let mut action = None;
     for (i, reward) in rewards.iter().enumerate() {
         let (row, column) = ((i / columns) as f32, (i % columns) as f32);
-        let corner = rect.min + vec2(column * (width + GAP), row * (TILE.y + GAP));
-        let cell = Rect::from_min_size(corner, vec2(width, TILE.y));
+        let corner = rect.min + vec2(column * (width + GAP), row * (height + GAP));
+        let cell = Rect::from_min_size(corner, vec2(width, height));
         if !ui.is_rect_visible(cell) {
             continue;
         }
@@ -415,69 +443,72 @@ fn tile(
     let open = matches!(period, Period::Current | Period::Past);
     let ready = open && reward.ready();
     let p = ui.painter();
-    let (fill, edge) = if ready {
-        (
-            PANEL.lerp_to_gamma(GREEN, 0.06),
-            LINE.lerp_to_gamma(GREEN, 0.4),
-        )
-    } else if period == Period::Current {
-        (PANEL, LINE)
+    // Keep the controls still when hovering. Only the artwork is raised.
+    let base = rect.with_max_y(rect.top() + PICTURE);
+    let hit = ui.interact(base, response.id.with("art"), Sense::hover());
+    let raised = ready || hit.hovered();
+    let panel = if raised {
+        widgets::lift(ui, base, 4.)
     } else {
-        // Other days are already inside a card.
-        (RAISED.gamma_multiply(0.55), Color32::TRANSPARENT)
+        base
     };
-    p.rect(
-        rect,
-        14,
-        fill,
-        Stroke::new(1.0_f32, edge),
+    let fill = if ready {
+        TWITCH_PANEL.lerp_to_gamma(TWITCH, 0.16)
+    } else if period == Period::Current {
+        SURFACE
+    } else {
+        TWITCH_PANEL
+    };
+    p.rect_filled(panel, 0, fill);
+    p.rect_stroke(
+        panel,
+        0,
+        Stroke::new(1.0_f32, Color32::from_white_alpha(14)),
         StrokeKind::Inside,
     );
-
-    let center = pos2(rect.center().x, rect.top() + 14. + ART / 2.);
+    let center = panel.center();
     let art = reward.image_urls.iter().find_map(|url| thumbnails.get(url));
     if let Some(texture) = &art {
-        let fade = if reward.claimed { 0.5 } else { 1. };
+        let fade = if reward.claimed && !hit.hovered() {
+            0.68
+        } else {
+            1.
+        };
         Image::from_texture(texture)
-            .corner_radius(10)
             .tint(Color32::WHITE.gamma_multiply(fade))
             .paint_at(ui, Rect::from_center_size(center, fit(texture, ART)));
     } else {
-        let slot = Rect::from_center_size(center, Vec2::splat(ART - 10.));
-        p.rect_filled(slot, 14, fill.lerp_to_gamma(BORDER, 0.45));
-        Icon::Gift.paint(p, center, 28., FAINT);
+        Icon::Gift.paint(p, center, 30., if ready { TWITCH_TEXT } else { FAINT });
     }
-    if reward.claimed {
-        let at = center + Vec2::splat(ART / 2. - 8.);
-        p.circle_filled(at, 11., PANEL);
-        p.circle_filled(at, 9., GREEN);
-        Icon::Check.paint(p, at, 12., BG);
-    }
-
-    let inner = rect.shrink2(vec2(12., 12.));
     let color = if reward.claimed { MUTED } else { WHITE };
-    let mut job = LayoutJob::simple(reward.name.clone(), heading_font(13.), color, inner.width());
-    job.halign = Align::Center;
+    let mut job = LayoutJob::simple(reward.name.clone(), heading_font(13.5), color, rect.width());
     job.wrap = TextWrapping {
-        max_width: inner.width(),
+        max_width: rect.width(),
         max_rows: 2,
         overflow_character: Some('…'),
         ..Default::default()
     };
     let name = p.layout_job(job);
     let elided = name.elided;
-    let y = rect.top() + 14. + ART + 25. - name.size().y / 2.;
-    p.galley(pos2(rect.center().x, y), name, color);
-
-    let foot = Rect::from_min_max(pos2(inner.left(), inner.bottom() - 28.), inner.max);
+    let title = Rect::from_min_size(base.left_bottom() + vec2(0., 6.), name.size());
+    p.galley(title.min, name, color);
+    if elided {
+        ui.interact(title, response.id.with("title"), Sense::hover())
+            .on_hover_text(&reward.name);
+    }
+    if art.is_some() {
+        hit.on_hover_ui(|ui| preview(ui, reward, thumbnails));
+    }
+    let foot = rect.with_min_y(rect.bottom() - 27.);
     let mut clicked = false;
     let complete = reward.required > 0 && reward.current >= reward.required;
     if reward.claimed {
-        caption(ui, foot, "Получено", GREEN);
+        Icon::Check.paint(ui.painter(), foot.left_center() + vec2(7., 0.), 15., GREEN);
+        caption(ui, foot.with_min_x(foot.left() + 20.), "Получено", GREEN);
     } else if ready {
         widgets::inside(ui, foot, widgets::from_left(), |ui| {
             ui.add_enabled_ui(enabled, |ui| {
-                clicked = widgets::button(ui, Tone::Good, None, "Забрать", foot.size()).clicked();
+                clicked = widgets::button(ui, Tone::Twitch, None, "Забрать", foot.size()).clicked();
             });
         });
     } else if open && complete {
@@ -491,16 +522,13 @@ fn tile(
     } else if reward.required > 0 {
         caption(ui, foot, &format!("{} мин", reward.required), FAINT);
     }
-    if art.is_some() || elided {
-        response.on_hover_ui(|ui| preview(ui, reward, thumbnails));
-    }
     clicked
 }
 
 fn caption(ui: &Ui, foot: Rect, label: &str, color: Color32) {
     ui.painter().text(
-        foot.center(),
-        Align2::CENTER_CENTER,
+        foot.left_center(),
+        Align2::LEFT_CENTER,
         label,
         heading_font(12.5),
         color,
@@ -508,18 +536,20 @@ fn caption(ui: &Ui, foot: Rect, label: &str, color: Color32) {
 }
 
 fn progress(ui: &Ui, foot: Rect, reward: &Reward, period: Period) {
-    let bar = Rect::from_min_max(pos2(foot.left(), foot.bottom() - 6.), foot.max);
+    let bar = foot.with_min_y(foot.bottom() - 5.);
     let live = period == Period::Current;
-    let color = if live {
-        VIOLET.lerp_to_gamma(LILAC, 0.45)
-    } else {
-        FAINT
-    };
+    let color = if live { TWITCH } else { FAINT };
     let fraction = reward.current as f32 / reward.required as f32;
     widgets::progress(ui, bar, fraction, color);
     let font = || FontId::proportional(12.);
     let y = foot.top() + 10.;
-    let percent = line(ui, &percent(reward), font(), WHITE, foot.width());
+    let percent = line(
+        ui,
+        &percent(reward),
+        heading_font(12.),
+        TWITCH_TEXT,
+        foot.width(),
+    );
     let minutes = format!("{} из {} мин", reward.current, reward.required);
     let minutes = line(ui, &minutes, font(), MUTED, foot.width());
     let fits = minutes.size().x + percent.size().x + 6. <= foot.width();
@@ -531,7 +561,7 @@ fn progress(ui: &Ui, foot: Rect, reward: &Reward, period: Period) {
     }
 }
 
-fn percent(reward: &Reward) -> String {
+pub(super) fn percent(reward: &Reward) -> String {
     if reward.required == 0 {
         return "—".to_owned();
     }
@@ -549,12 +579,12 @@ fn fit(texture: &TextureHandle, side: f32) -> Vec2 {
 
 /// The full name and larger pictures of everything in the reward.
 fn preview(ui: &mut Ui, reward: &Reward, thumbnails: &mut Thumbnails) {
-    ui.set_max_width(280.);
+    ui.set_max_width(216.);
     ui.label(title(&reward.name, 14., WHITE));
     let side = if reward.image_urls.len() > 1 {
-        80.
+        72.
     } else {
-        160.
+        112.
     };
     ui.horizontal_wrapped(|ui| {
         for url in &reward.image_urls {

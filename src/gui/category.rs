@@ -13,7 +13,7 @@ use eframe::egui::{
     vec2,
 };
 
-use super::{BORDER, CATALOG_BG, Icon, LILAC, MUTED, Thumbnails, VIOLET, WHITE, text, widgets};
+use super::{BORDER, Icon, LILAC, MUTED, TWITCH_BG, Thumbnails, VIOLET, WHITE, text, widgets};
 use crate::search::{Game, Search};
 use crate::{api, twitch};
 
@@ -255,7 +255,7 @@ impl CategoryField {
             sw: 6,
             ..CornerRadius::ZERO
         };
-        ui.painter().rect_filled(field, corners, CATALOG_BG);
+        ui.painter().rect_filled(field, corners, TWITCH_BG);
         let input = widgets::inside(ui, field, widgets::from_left(), |ui| {
             if !editing {
                 ui.disable();
@@ -299,8 +299,12 @@ impl CategoryField {
         } else {
             SEARCH_BORDER
         };
-        ui.painter()
-            .rect_stroke(field, corners, Stroke::new(2., border), StrokeKind::Inside);
+        ui.painter().rect_stroke(
+            field,
+            corners,
+            Stroke::new(2.0_f32, border),
+            StrokeKind::Inside,
+        );
         let clicked = input.clicked() || search.clicked();
         if input.changed() {
             self.selected = None;

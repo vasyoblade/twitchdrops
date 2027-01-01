@@ -87,8 +87,8 @@ impl View {
         state: &Snapshot,
     ) -> Option<Command> {
         let area = ui.max_rect();
-        let fill = if self.page == Page::New {
-            Color32::from_rgb(31, 31, 35)
+        let fill = if matches!(self.page, Page::New | Page::Session) {
+            super::TWITCH_PANEL
         } else {
             SIDEBAR
         };

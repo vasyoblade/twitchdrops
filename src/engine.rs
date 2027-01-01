@@ -1030,7 +1030,7 @@ impl Job {
         state.status = if self.last_change.elapsed() > Duration::from_secs(300) {
             "Прогресс не меняется. Если так продолжится, сменю канал."
         } else {
-            "Плейлист обновляется. Прогресс поступает от Twitch."
+            "Прогресс обновляется по данным Twitch."
         }
         .into();
         Ok(Some(POLL))
