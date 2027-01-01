@@ -453,6 +453,7 @@ impl Engine {
             session.power.set_enabled(false);
             let s = &mut session.snapshot;
             s.running = false;
+            s.stalled = false;
             s.next_check = None;
             s.busy = false;
             s.error = Some("Процесс подключения завершился. Перезапустите Drops.".into());
@@ -552,6 +553,7 @@ fn worker(
                 mode = Mode::Idle;
                 state.busy = false;
                 state.running = false;
+                state.stalled = false;
                 state.next_check = None;
                 state.error = None;
                 state.device_code = None;
@@ -828,6 +830,7 @@ const POLL: Duration = Duration::from_secs(20);
 const SYNC: Duration = Duration::from_secs(85);
 const DISCOVERY: Duration = Duration::from_secs(5 * 60);
 const RECHECK: Duration = Duration::from_secs(10);
+const STALL_WARNING: Duration = Duration::from_secs(5 * 60);
 const STALL: Duration = Duration::from_secs(10 * 60);
 
 // Only send IDs still present in the worker's current selection. A click can
@@ -900,6 +903,7 @@ struct Job {
     choice: ChannelChoice,
     cooldown: HashMap<String, Instant>,
     last_change: Instant,
+    unchanged_checks: u32,
     allowed_offset: usize,
 }
 
@@ -916,6 +920,7 @@ impl Job {
             choice: ChannelChoice::Auto,
             cooldown: HashMap::new(),
             last_change: Instant::now(),
+            unchanged_checks: 0,
             allowed_offset: 0,
         }
     }
@@ -928,6 +933,7 @@ impl Job {
     }
 
     fn disconnect(&mut self, state: &mut Snapshot) {
+        self.reset_progress(state, Instant::now());
         if let Some(channel) = state.channel.take() {
             self.cooldown
                 .insert(channel, Instant::now() + Duration::from_secs(180));
@@ -935,6 +941,33 @@ impl Job {
         state.avatar_url = None;
         state.viewers = 0;
         self.stream = None;
+    }
+
+    fn reset_progress(&mut self, state: &mut Snapshot, now: Instant) {
+        state.stalled = false;
+        self.last_change = now;
+        self.unchanged_checks = 0;
+    }
+
+    // Count inventory replies, never playlist polls. One late reply after sleep
+    // or an outage isn't enough evidence to mark a stream as stuck.
+    fn record_check(&mut self, state: &mut Snapshot, changed: bool, now: Instant) {
+        let earning = state.running
+            && state.channel.is_some()
+            && state.error.is_none()
+            && state
+                .rewards
+                .iter()
+                .any(|r| !r.claimed && !r.ready() && r.current < r.required);
+        if changed || !earning {
+            self.reset_progress(state, now);
+        } else {
+            self.unchanged_checks = self.unchanged_checks.saturating_add(1);
+        }
+    }
+
+    fn stalled_for(&self, now: Instant, threshold: Duration) -> bool {
+        self.unchanged_checks >= 3 && now.saturating_duration_since(self.last_change) >= threshold
     }
 
     fn set_channels(&mut self, choice: ChannelChoice, state: &mut Snapshot) -> bool {
@@ -988,6 +1021,7 @@ impl Job {
     }
 
     fn wait_for_rewards(&mut self, state: &mut Snapshot) {
+        self.reset_progress(state, Instant::now());
         // A completed day isn't a failing channel. Allow the next day to
         // pick the same streamer again, with freshly checked eligibility.
         state.channel = None;
@@ -1045,9 +1079,8 @@ impl Job {
             .iter()
             .flat_map(|c| c.rewards.iter().cloned())
             .collect();
-        if state.refresh_rewards(rewards, catalogue.others) {
-            self.last_change = Instant::now();
-        }
+        let changed = state.refresh_rewards(rewards, catalogue.others);
+        self.record_check(state, changed, Instant::now());
         state.updated = Some(now);
         self.campaigns = inventory;
         self.schedule(state, now);
@@ -1192,7 +1225,6 @@ impl Job {
             state.viewers = channel.viewers;
             self.stream = Some(stream);
             self.allowed_offset = 0;
-            self.last_change = Instant::now();
             return Ok(true);
         }
         failure.map_or(Ok(false), Err)
@@ -1221,7 +1253,7 @@ impl Job {
             let mut suitable = false;
             if let Some(c) = current
                 && self.accepts(&login)
-                && self.last_change.elapsed() < STALL
+                && !self.stalled_for(Instant::now(), STALL)
             {
                 suitable = api.eligible(&c, &self.campaigns)?;
                 state.viewers = c.viewers;
@@ -1255,17 +1287,29 @@ impl Job {
         if let Some(playlist) = &mut self.stream {
             playlist.poll(&api.http, &mut api.bytes)?;
         }
-        state.status = if self.last_change.elapsed() > Duration::from_secs(300)
-            && matches!(self.choice, ChannelChoice::Manual(_))
-        {
-            "Прогресс не меняется. Если так продолжится, переподключусь."
-        } else if self.last_change.elapsed() > Duration::from_secs(300) {
-            "Прогресс не меняется. Если так продолжится, сменю канал."
-        } else {
-            "Прогресс обновляется по данным Twitch."
-        }
-        .into();
+        self.report_progress(state, sync, Instant::now());
         Ok(Some(POLL))
+    }
+
+    fn report_progress(&self, state: &mut Snapshot, checked: bool, now: Instant) {
+        // Only show a warning after Twitch confirmed that the channel is
+        // still eligible and its playlist is reachable.
+        if checked {
+            state.stalled = self.stalled_for(now, STALL_WARNING);
+        }
+        state.status = if state.stalled {
+            let pinned = matches!(self.choice, ChannelChoice::Manual(_))
+                || matches!(&self.choice, ChannelChoice::Pool(names) if names.len() == 1);
+            let minutes = now.saturating_duration_since(self.last_change).as_secs() / 60;
+            let action = if pinned {
+                "переподключусь"
+            } else {
+                "сменю канал"
+            };
+            format!("Прогресс не меняется {minutes} мин. После 10 мин {action}.")
+        } else {
+            "Прогресс обновляется по данным Twitch.".into()
+        };
     }
 }
 
@@ -1282,6 +1326,81 @@ mod tests {
             claim_id: Some(id.into()),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn only_confirmed_inventory_checks_can_flag_stalled_progress() {
+        let mut job = Job::new("rust".into(), false);
+        let start = job.last_change;
+        let mut state = Snapshot {
+            running: true,
+            channel: Some("live".into()),
+            rewards: vec![Reward {
+                current: 8,
+                required: 60,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        // One late response and many playlist polls are not enough.
+        for i in 1..=2 {
+            let now = start + STALL_WARNING + SYNC * i;
+            job.record_check(&mut state, false, now);
+            job.report_progress(&mut state, true, now);
+            assert!(!state.stalled);
+        }
+        let now = start + STALL_WARNING + SYNC * 3;
+        job.record_check(&mut state, false, now);
+        job.report_progress(&mut state, false, now);
+        assert!(!state.stalled);
+        job.report_progress(&mut state, true, now);
+        assert!(state.stalled && state.status.contains("сменю канал"));
+        assert!(!job.stalled_for(now, STALL));
+        assert!(job.stalled_for(start + STALL, STALL));
+        job.choice = ChannelChoice::Manual("live".into());
+        job.report_progress(&mut state, true, now);
+        assert!(state.status.contains("переподключусь"));
+
+        state.rewards[0].current += 1;
+        job.record_check(&mut state, true, now + SYNC);
+        assert!(!state.stalled);
+        for i in 1..=4 {
+            job.record_check(&mut state, false, now + SYNC + POLL * i);
+        }
+        job.report_progress(&mut state, true, now + SYNC + POLL * 4);
+        assert!(
+            !state.stalled,
+            "manual refresh cannot bypass the five-minute minimum"
+        );
+        job.report_progress(&mut state, true, now + SYNC + STALL_WARNING);
+        assert!(state.stalled);
+        job.disconnect(&mut state);
+        assert!(!state.stalled && job.unchanged_checks == 0);
+    }
+
+    #[test]
+    fn waiting_ready_rewards_and_failed_checks_do_not_count_as_stalls() {
+        let mut job = Job::new("rust".into(), false);
+        let now = job.last_change + STALL;
+        let mut state = Snapshot {
+            running: true,
+            rewards: vec![Reward {
+                required: 60,
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        job.record_check(&mut state, false, now);
+        state.channel = Some("live".into());
+        state.error = Some("offline".into());
+        job.record_check(&mut state, false, now);
+        state.error = None;
+        state.rewards[0] = available("a");
+        job.record_check(&mut state, false, now);
+        assert_eq!(job.unchanged_checks, 0);
+        state.stalled = true;
+        job.wait_for_rewards(&mut state);
+        assert!(!state.stalled);
     }
 
     #[test]

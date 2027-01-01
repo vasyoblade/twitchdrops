@@ -45,6 +45,8 @@ impl Item {
         let ready = state.rewards.iter().filter(|r| r.ready()).count();
         let (stage, mut text) = if state.error.is_some() {
             (Stage::Error, "Повторное подключение к Twitch".into())
+        } else if state.stalled && state.channel.is_some() {
+            (Stage::Error, "Прогресс не меняется уже 5 минут".into())
         } else if let Some(reward) = nearest(&state.rewards) {
             let left = reward.required - reward.current;
             let stage = if state.channel.is_some() {
@@ -185,6 +187,17 @@ mod tests {
         s.rewards[0].claimed = true;
         // Reaching 100% alone does not make a drop claimable.
         assert_eq!(Item::from_snapshot(&s).unwrap().stage, Stage::Waiting);
+    }
+
+    #[test]
+    fn stalled_stream_replaces_the_timer_until_progress_returns() {
+        let mut s = session();
+        s.stalled = true;
+        let item = Item::from_snapshot(&s).unwrap();
+        assert_eq!(item.stage, Stage::Error);
+        assert!(item.tooltip().contains("Прогресс не меняется"));
+        s.stalled = false;
+        assert_eq!(Item::from_snapshot(&s).unwrap().stage, Stage::Watching(15));
     }
 
     #[test]
