@@ -427,8 +427,7 @@ fn grid(
             estimate.show(ui, cell.with_min_y(tile_bottom), id.with("estimate"));
         }
         let response = ui.interact(cell.with_max_y(tile_bottom), id, Sense::hover());
-        let enabled = !state.claiming && !state.busy;
-        if tile(ui, response, reward, period, enabled, thumbnails)
+        if tile(ui, response, reward, period, state, thumbnails)
             && let Some(id) = &reward.claim_id
         {
             action = Some(Command::Claim(vec![id.clone()]));
@@ -437,18 +436,76 @@ fn grid(
     action
 }
 
+#[derive(Clone, Copy)]
+struct ClaimPulse {
+    frame: u64,
+    claimed: bool,
+    started: Option<f64>,
+}
+
+// The first frame already contains the user's inventory. Animate only a
+// visible transition, including an automatic claim between two polls.
+fn claim_pulse(ui: &Ui, state: &Snapshot, reward: &Reward) -> f32 {
+    if reward.drop_id.is_empty() {
+        return 0.;
+    }
+    let id = ui.make_persistent_id((
+        "claim-pulse",
+        &state.account,
+        &state.slug,
+        &reward.window,
+        &reward.drop_id,
+    ));
+    let frame = ui.ctx().cumulative_frame_nr();
+    let now = ui.input(|i| i.time);
+    let intensity = ui.data_mut(|data| {
+        let pulse = data.get_temp_mut_or(
+            id,
+            ClaimPulse {
+                frame,
+                claimed: reward.claimed,
+                started: None,
+            },
+        );
+        if !reward.claimed || frame.saturating_sub(pulse.frame) > 1 {
+            pulse.started = None;
+        } else if !pulse.claimed {
+            pulse.started = Some(now);
+        }
+        pulse.frame = frame;
+        pulse.claimed = reward.claimed;
+        let Some(start) = pulse.started else {
+            return 0.;
+        };
+        let t = ((now - start) / 0.85).clamp(0., 1.) as f32;
+        if t >= 1. {
+            pulse.started = None;
+        }
+        (1. - t).powi(2)
+    });
+    if intensity > 0. {
+        ui.ctx().request_repaint();
+    }
+    intensity
+}
+
 /// Returns whether the reward should be claimed.
 fn tile(
     ui: &mut Ui,
     response: Response,
     reward: &Reward,
     period: Period,
-    enabled: bool,
+    state: &Snapshot,
     thumbnails: &mut Thumbnails,
 ) -> bool {
     let rect = response.rect;
     let open = matches!(period, Period::Current | Period::Past);
     let ready = open && reward.ready();
+    let pulse = if open {
+        claim_pulse(ui, state, reward)
+    } else {
+        0.
+    };
     let p = ui.painter();
     // Keep the controls still when hovering. Only the artwork is raised.
     let base = rect.with_max_y(rect.top() + PICTURE);
@@ -466,26 +523,37 @@ fn tile(
     } else {
         TWITCH_PANEL
     };
-    p.rect_filled(panel, 0, fill);
+    p.rect_filled(panel, 0, fill.lerp_to_gamma(GREEN, 0.23 * pulse));
     p.rect_stroke(
         panel,
         0,
-        Stroke::new(1.0_f32, Color32::from_white_alpha(14)),
+        Stroke::new(
+            1. + pulse,
+            Color32::from_white_alpha(14).lerp_to_gamma(GREEN, pulse),
+        ),
         StrokeKind::Inside,
     );
     let center = panel.center();
     let art = reward.image_urls.iter().find_map(|url| thumbnails.get(url));
     if let Some(texture) = &art {
         let fade = if reward.claimed && !hit.hovered() {
-            0.68
+            0.68 + 0.32 * pulse
         } else {
             1.
         };
         Image::from_texture(texture)
             .tint(Color32::WHITE.gamma_multiply(fade))
-            .paint_at(ui, Rect::from_center_size(center, fit(texture, ART)));
+            .paint_at(
+                ui,
+                Rect::from_center_size(center, fit(texture, ART + 7. * pulse)),
+            );
     } else {
-        Icon::Gift.paint(p, center, 30., if ready { TWITCH_TEXT } else { FAINT });
+        let tint = if ready {
+            TWITCH_TEXT
+        } else {
+            FAINT.lerp_to_gamma(GREEN, pulse)
+        };
+        Icon::Gift.paint(p, center, 30. + 5. * pulse, tint);
     }
     let color = if reward.claimed { MUTED } else { WHITE };
     let mut job = LayoutJob::simple(reward.name.clone(), heading_font(13.5), color, rect.width());
@@ -510,11 +578,16 @@ fn tile(
     let mut clicked = false;
     let complete = reward.required > 0 && reward.current >= reward.required;
     if reward.claimed {
-        Icon::Check.paint(ui.painter(), foot.left_center() + vec2(7., 0.), 15., GREEN);
+        Icon::Check.paint(
+            ui.painter(),
+            foot.left_center() + vec2(7., 0.),
+            15. + 5. * pulse,
+            GREEN,
+        );
         caption(ui, foot.with_min_x(foot.left() + 20.), "Получено", GREEN);
     } else if ready {
         widgets::inside(ui, foot, widgets::from_left(), |ui| {
-            ui.add_enabled_ui(enabled, |ui| {
+            ui.add_enabled_ui(!state.claiming && !state.busy, |ui| {
                 clicked = widgets::button(ui, Tone::Twitch, None, "Забрать", foot.size()).clicked();
             });
         });
@@ -769,6 +842,40 @@ mod tests {
         for (at, id) in single.into_iter().zip(["today", "first", "second"]) {
             assert!(matches!(press(at), Some(Command::Claim(ids)) if ids == [id]));
         }
+    }
+
+    #[test]
+    fn pulse_needs_a_visible_confirmation_and_expires_without_restarting() {
+        let mut probe = Probe::new(460., 320.);
+        let state = Snapshot {
+            account: Some("viewer".into()),
+            ..Default::default()
+        };
+        let mut draw = |state: &Snapshot, id: &str, claimed, ready: bool| {
+            let reward = Reward {
+                drop_id: id.into(),
+                claimed,
+                claim_id: ready.then(|| "claim".into()),
+                ..Default::default()
+            };
+            let mut value = 0.;
+            probe.frame(vec![], |ctx| {
+                CentralPanel::default().show(ctx, |ui| value = claim_pulse(ui, state, &reward));
+            });
+            value
+        };
+        assert_eq!(draw(&state, "already", true, false), 0.);
+        assert_eq!(draw(&state, "manual", false, false), 0.);
+        assert_eq!(draw(&state, "manual", false, true), 0.);
+        assert!(draw(&state, "manual", true, true) > 0.);
+        assert_eq!(draw(&state, "manual", true, false), 0.);
+        assert_eq!(draw(&state, "auto", false, false), 0.);
+        assert!(draw(&state, "auto", true, true) > 0.);
+        assert_eq!(draw(&state, "hidden", false, true), 0.);
+        assert_eq!(draw(&state, "different", true, true), 0.);
+        assert_eq!(draw(&state, "hidden", true, true), 0.);
+        assert_eq!(draw(&state, "other-account", false, true), 0.);
+        assert_eq!(draw(&Snapshot::default(), "other-account", true, true), 0.);
     }
 
     #[test]
