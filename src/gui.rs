@@ -15,6 +15,8 @@ mod catalog;
 mod category;
 mod games;
 mod icon;
+#[cfg(any(target_os = "macos", windows))]
+mod indicator;
 mod login;
 mod rewards;
 mod session;
@@ -91,6 +93,8 @@ pub fn run(
             view.restore(load(&path));
             view.claim |= auto_claim;
             Ok(Box::new(App {
+                #[cfg(any(target_os = "macos", windows))]
+                _indicator: indicator::attach(cc, &engine),
                 engine,
                 search,
                 saved: view.saved(),
@@ -131,6 +135,8 @@ impl Default for Saved {
 
 struct App {
     engine: Engine,
+    #[cfg(any(target_os = "macos", windows))]
+    _indicator: indicator::Registration,
     search: Search,
     view: View,
     saved: Saved,

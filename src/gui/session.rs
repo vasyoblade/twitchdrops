@@ -30,14 +30,14 @@ fn badge(state: &Snapshot) -> (&'static str, Color32) {
 }
 
 /// The reward that needs the least time. Twitch counts all of them at once.
-fn nearest(rewards: &[Reward]) -> Option<&Reward> {
+pub(super) fn nearest(rewards: &[Reward]) -> Option<&Reward> {
     rewards
         .iter()
         .filter(|r| !r.claimed && !r.ready() && r.current < r.required)
         .min_by_key(|r| r.required - r.current)
 }
 
-fn minutes(value: u64) -> String {
+pub(super) fn minutes(value: u64) -> String {
     match (value / 60, value % 60) {
         (0, minutes) => format!("{minutes} мин"),
         (hours, 0) => format!("{hours} ч"),

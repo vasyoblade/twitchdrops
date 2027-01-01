@@ -217,7 +217,9 @@ fn fit(free: Vec2) -> Vec2 {
 }
 
 #[cfg(target_os = "macos")]
-fn native(cc: &CreationContext<'_>) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
+pub(super) fn native(
+    cc: &CreationContext<'_>,
+) -> Option<objc2::rc::Retained<objc2_app_kit::NSWindow>> {
     let RawWindowHandle::AppKit(handle) = cc.window_handle().ok()?.as_raw() else {
         return None;
     };
@@ -227,7 +229,7 @@ fn native(cc: &CreationContext<'_>) -> Option<objc2::rc::Retained<objc2_app_kit:
 }
 
 #[cfg(windows)]
-fn native(cc: &CreationContext<'_>) -> Option<*mut std::ffi::c_void> {
+pub(super) fn native(cc: &CreationContext<'_>) -> Option<*mut std::ffi::c_void> {
     let RawWindowHandle::Win32(handle) = cc.window_handle().ok()?.as_raw() else {
         return None;
     };

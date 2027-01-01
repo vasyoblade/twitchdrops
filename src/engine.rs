@@ -276,13 +276,24 @@ use crate::{
 };
 use anyhow::{Result, ensure};
 
+type Observer = Box<dyn Fn(&Snapshot) + Send>;
+
 #[derive(Default)]
 struct Session {
     snapshot: Snapshot,
+    observer: Option<Observer>,
     #[cfg(target_os = "macos")]
     keep_awake: bool,
     #[cfg(target_os = "macos")]
     power: crate::power::Power,
+}
+
+impl Session {
+    fn notify(&self) {
+        if let Some(observer) = &self.observer {
+            observer(&self.snapshot);
+        }
+    }
 }
 
 type Shared = Arc<Mutex<Session>>;
@@ -324,6 +335,14 @@ impl Engine {
         })
     }
 
+    /// Runs under the session lock. Only queue updates here, never wait for the UI.
+    #[cfg(any(target_os = "macos", windows))]
+    pub fn on_snapshot(&self, observer: impl Fn(&Snapshot) + Send + 'static) {
+        let mut session = self.state.lock().unwrap();
+        session.observer = Some(Box::new(observer));
+        session.notify();
+    }
+
     pub fn snapshot(&self) -> Snapshot {
         let pending = self.claiming.load(Ordering::Acquire);
         let session = self.state.lock().unwrap();
@@ -363,6 +382,7 @@ impl Engine {
             s.next_check = None;
             s.busy = false;
             s.error = Some("Процесс подключения завершился. Перезапустите Drops.".into());
+            session.notify();
         }
     }
 }
@@ -370,6 +390,7 @@ impl Engine {
 impl Drop for Engine {
     fn drop(&mut self) {
         self.cancel.store(true, Ordering::Release);
+        self.state.lock().unwrap().observer = None;
         #[cfg(target_os = "macos")]
         self.keep_awake(false);
     }
@@ -423,6 +444,7 @@ fn publish(state: &mut Snapshot, shared: &Shared, api: &Api) {
         session.power.set_enabled(enabled);
     }
     session.snapshot = state.clone();
+    session.notify();
 }
 
 fn worker(

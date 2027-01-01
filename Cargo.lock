@@ -610,14 +610,17 @@ checksum = "d8b14ccef22fc6f5a8f4d7d768562a182c04ce9a3b3157b91390b52ddfdf1a76"
 name = "drops"
 version = "0.5.1"
 dependencies = [
+ "ab_glyph",
  "anyhow",
  "chrono",
  "clap",
+ "dispatch2",
  "eframe",
  "find-msvc-tools",
  "image",
  "objc2 0.6.5",
  "objc2-app-kit 0.3.2",
+ "objc2-foundation 0.3.2",
  "raw-window-handle",
  "reqwest",
  "ring",
@@ -626,6 +629,7 @@ dependencies = [
  "serde_json",
  "signal-hook",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

@@ -24,8 +24,21 @@ ring = "0.17"
 semver = "1"
 
 [target.'cfg(target_os = "macos")'.dependencies]
+dispatch2 = { version = "0.3", default-features = false, features = ["std"] }
 objc2 = "0.6"
-objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSButton", "NSControl", "NSLayoutConstraint", "NSResponder", "NSScreen", "NSToolbar", "NSView", "NSWindow"] }
+objc2-app-kit = { version = "0.3", default-features = false, features = [
+    "std", "objc2-core-foundation", "NSApplication", "NSButton", "NSCell",
+    "NSControl", "NSFont", "NSFontDescriptor", "NSImage", "NSLayoutConstraint",
+    "NSMenu", "NSMenuItem", "NSResponder", "NSScreen",
+    "NSStatusBar", "NSStatusBarButton", "NSStatusItem", "NSToolbar", "NSView", "NSWindow",
+] }
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSString"] }
+
+[target.'cfg(windows)'.dependencies]
+ab_glyph = "0.2"
+windows-sys = { version = "0.61.2", features = [
+    "Win32_Foundation", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging",
+] }
 
 [target.'cfg(windows)'.build-dependencies]
 find-msvc-tools = "0.1.18"
