@@ -116,6 +116,34 @@ impl View {
             });
         });
 
+        #[cfg(any(target_os = "macos", windows))]
+        group(ui, "В фоне", |ui| {
+            let name = "Системные уведомления";
+            let mut enabled = self.notifications.is_enabled();
+            let caption = if self.save_failed {
+                (NOT_SAVED, CORAL)
+            } else if self.notifications.denied() {
+                ("Разрешите уведомления для Drops в настройках macOS", CORAL)
+            } else {
+                ("Новые награды, завершение кампании и ошибки фарма", MUTED)
+            };
+            row(ui, Icon::Bell, name, caption, 36., |ui, rect| {
+                widgets::switch(ui, rect, &mut enabled, name)
+            });
+            if enabled != self.notifications.is_enabled() {
+                self.notifications.set(enabled);
+            }
+            rule(ui);
+            let name = "Автозапуск";
+            let caption = self.startup_error.as_deref().map_or(
+                ("Открывать Drops в фоне при входе в систему", MUTED),
+                |error| (error, CORAL),
+            );
+            row(ui, Icon::Power, name, caption, 36., |ui, rect| {
+                widgets::switch(ui, rect, &mut self.autostart, name)
+            });
+        });
+
         group(ui, "О приложении", |ui| {
             let name = format!("Drops {VERSION}");
             #[cfg(any(target_os = "macos", windows))]

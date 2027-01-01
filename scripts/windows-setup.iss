@@ -101,9 +101,16 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+const
+  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
 var
-  Data: String;
+  Data, Startup: String;
 begin
+  // Keep a portable copy's startup preference if it points elsewhere.
+  if (CurUninstallStep = usPostUninstall) and
+    RegQueryStringValue(HKCU, RunKey, 'TwitchDrops', Startup) and
+    (CompareText(Startup, ExpandConstant('"{app}\Drops.exe" --background')) = 0) then
+    RegDeleteValue(HKCU, RunKey, 'TwitchDrops');
   Data := ExpandConstant('{localappdata}\drops');
   if (CurUninstallStep = usPostUninstall) and DirExists(Data) and
     (SuppressibleTaskDialogMsgBox('Оставить вход в Twitch и список игр?',

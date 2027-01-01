@@ -1,7 +1,7 @@
 //! The system indicator follows the worker, even when the window is minimized.
 use std::{
     cell::RefCell,
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex, atomic::AtomicBool},
 };
 
 use super::{
@@ -181,7 +181,12 @@ pub(super) fn handle_window(
 
 pub(super) struct Registration;
 
-pub(super) fn attach(cc: &eframe::CreationContext<'_>, engine: &Engine) -> Registration {
+pub(super) fn attach(
+    cc: &eframe::CreationContext<'_>,
+    engine: &Engine,
+    notifications_enabled: Arc<AtomicBool>,
+) -> Registration {
+    let on_notification = super::notifications::observer(cc, notifications_enabled);
     let native = Indicator::new(cc);
     #[cfg(windows)]
     let notify = native.notifier();
@@ -203,6 +208,7 @@ pub(super) fn attach(cc: &eframe::CreationContext<'_>, engine: &Engine) -> Regis
             drop(previous);
             notify();
         }
+        on_notification(state);
     });
     Registration
 }

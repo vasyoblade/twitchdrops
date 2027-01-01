@@ -18,10 +18,14 @@ mod icon;
 #[cfg(any(target_os = "macos", windows))]
 mod indicator;
 mod login;
+#[cfg(any(target_os = "macos", windows))]
+mod notifications;
 mod rewards;
 mod session;
 mod settings;
 mod sidebar;
+#[cfg(any(target_os = "macos", windows))]
+mod startup;
 mod thumbnails;
 #[cfg(any(target_os = "macos", windows))]
 mod updater;
@@ -63,6 +67,7 @@ pub fn run(
     initial_category: Option<String>,
     auto_claim: bool,
     category_path: PathBuf,
+    #[cfg(any(target_os = "macos", windows))] _background: bool,
 ) -> anyhow::Result<()> {
     let icon = Arc::new(eframe::icon_data::from_png_bytes(ICON_PNG)?);
     let options = eframe::NativeOptions {
@@ -90,11 +95,16 @@ pub fn run(
                 keep_awake: load(&sleep_path).unwrap_or(false),
                 ..View::new(&cc.egui_ctx, &icon)
             };
+            #[cfg(any(target_os = "macos", windows))]
+            match startup::enabled() {
+                Ok(value) => view.autostart = value,
+                Err(error) => view.startup_error = Some(format!("{error:#}")),
+            }
             view.restore(load(&path));
             view.claim |= auto_claim;
             Ok(Box::new(App {
                 #[cfg(any(target_os = "macos", windows))]
-                _indicator: indicator::attach(cc, &engine),
+                _indicator: indicator::attach(cc, &engine, view.notifications.enabled.clone()),
                 engine,
                 search,
                 saved: view.saved(),
@@ -118,6 +128,8 @@ fn load<T: serde::de::DeserializeOwned>(path: &std::path::Path) -> Option<T> {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 struct Saved {
+    #[cfg(any(target_os = "macos", windows))]
+    notifications: bool,
     auto_claim: bool,
     sidebar: bool,
     games: Vec<games::Entry>,
@@ -126,6 +138,8 @@ struct Saved {
 impl Default for Saved {
     fn default() -> Self {
         Self {
+            #[cfg(any(target_os = "macos", windows))]
+            notifications: false,
             auto_claim: false,
             sidebar: true,
             games: Vec::new(),
@@ -177,7 +191,19 @@ impl eframe::App for App {
         let claim = self.view.claim;
         #[cfg(target_os = "macos")]
         let awake = self.view.keep_awake;
+        #[cfg(any(target_os = "macos", windows))]
+        let autostart = self.view.autostart;
         let action = self.view.show(ctx, &snapshot);
+        #[cfg(any(target_os = "macos", windows))]
+        if autostart != self.view.autostart {
+            self.view.startup_error =
+                startup::set_enabled(self.view.autostart)
+                    .err()
+                    .map(|error| {
+                        self.view.autostart = autostart;
+                        format!("{error:#}")
+                    });
+        }
         #[cfg(target_os = "macos")]
         if awake != self.view.keep_awake {
             self.view.sleep_save_failed =
@@ -339,6 +365,12 @@ struct View {
     sleep_save_failed: bool,
     #[cfg(any(target_os = "macos", windows))]
     updater: updater::Updater,
+    #[cfg(any(target_os = "macos", windows))]
+    notifications: notifications::Preferences,
+    #[cfg(any(target_os = "macos", windows))]
+    autostart: bool,
+    #[cfg(any(target_os = "macos", windows))]
+    startup_error: Option<String>,
 }
 
 impl View {
@@ -369,6 +401,12 @@ impl View {
             sleep_save_failed: false,
             #[cfg(any(target_os = "macos", windows))]
             updater: updater::Updater::default(),
+            #[cfg(any(target_os = "macos", windows))]
+            notifications: notifications::Preferences::default(),
+            #[cfg(any(target_os = "macos", windows))]
+            autostart: false,
+            #[cfg(any(target_os = "macos", windows))]
+            startup_error: None,
         }
     }
 
@@ -376,6 +414,8 @@ impl View {
         let first = saved.is_none();
         let saved = saved.unwrap_or_default();
         self.claim = saved.auto_claim;
+        #[cfg(any(target_os = "macos", windows))]
+        self.notifications.set(saved.notifications);
         self.sidebar = saved.sidebar;
         self.games = Games::restore(saved.games);
         // Older versions remembered only the last game.
@@ -387,6 +427,8 @@ impl View {
     fn saved(&self) -> Saved {
         Saved {
             auto_claim: self.claim,
+            #[cfg(any(target_os = "macos", windows))]
+            notifications: self.notifications.is_enabled(),
             sidebar: self.sidebar,
             games: self.games.list.clone(),
         }
@@ -877,6 +919,42 @@ mod tests {
             assert!(click(&mut probe, &mut view, &signed_in(), label).is_none());
             assert_eq!((view.claim, view.keep_awake), (claim, awake), "{label}");
         }
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn autostart_needs_an_explicit_click_and_is_not_a_saved_preference() {
+        let mut probe = Probe::new(960., 850.);
+        let mut screen = view(&probe);
+        screen.restore(serde_json::from_str(r#"{"autostart":true}"#).ok());
+        assert!(!screen.autostart);
+        let state = signed_in();
+        click(&mut probe, &mut screen, &state, "Настройки");
+        let before = screen.saved();
+        click(&mut probe, &mut screen, &state, "Автозапуск");
+        assert!(screen.autostart);
+        assert_eq!(screen.saved(), before);
+        click(&mut probe, &mut screen, &state, "Автозапуск");
+        assert!(!screen.autostart);
+    }
+
+    #[cfg(any(target_os = "macos", windows))]
+    #[test]
+    fn system_notifications_are_opt_in_and_persist_independently() {
+        let mut probe = Probe::new(960., 840.);
+        let mut screen = view(&probe);
+        screen.restore(serde_json::from_str(r#"{"auto_claim":true}"#).ok());
+        assert!(!screen.notifications.is_enabled());
+        let state = signed_in();
+        click(&mut probe, &mut screen, &state, "Настройки");
+        click(&mut probe, &mut screen, &state, "Системные уведомления");
+        let json = serde_json::to_vec(&screen.saved()).unwrap();
+        let mut restored = view(&probe);
+        restored.restore(serde_json::from_slice(&json).ok());
+        assert!(restored.notifications.is_enabled());
+        assert!(restored.claim);
+        click(&mut probe, &mut screen, &state, "Системные уведомления");
+        assert!(!screen.saved().notifications);
     }
 
     #[test]
