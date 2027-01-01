@@ -101,12 +101,11 @@ begin
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
-const
-  RunKey = 'Software\Microsoft\Windows\CurrentVersion\Run';
 var
-  Data, Startup: String;
+  Data, Startup, RunKey: String;
 begin
   // Keep a portable copy's startup preference if it points elsewhere.
+  RunKey := 'Software\Microsoft\Windows\CurrentVersion\Run';
   if (CurUninstallStep = usPostUninstall) and
     RegQueryStringValue(HKCU, RunKey, 'TwitchDrops', Startup) and
     (CompareText(Startup, ExpandConstant('"{app}\Drops.exe" --background')) = 0) then
