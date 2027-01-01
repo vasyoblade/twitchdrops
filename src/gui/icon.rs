@@ -18,6 +18,8 @@ pub(super) enum Icon {
     Sparkles,
     #[cfg(any(target_os = "macos", windows))]
     Bell,
+    #[cfg(any(target_os = "macos", windows))]
+    Power,
     #[cfg(target_os = "macos")]
     Moon,
     User,
@@ -62,6 +64,11 @@ impl Icon {
             p.rect_stroke(rect, radius * scale, stroke, StrokeKind::Middle);
         };
         match self {
+            #[cfg(any(target_os = "macos", windows))]
+            Self::Power => {
+                line(&[(0., -10.), (0., 0.)]);
+                arc(8.5, -0.3 * PI, 1.6 * PI);
+            }
             #[cfg(any(target_os = "macos", windows))]
             Self::Bell => {
                 for s in [-1., 1.] {

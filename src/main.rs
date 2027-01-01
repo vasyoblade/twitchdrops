@@ -48,6 +48,10 @@ use std::{
 struct Cli {
     #[command(subcommand)]
     command: Option<Action>,
+    /// Запустить приложение в фоне после входа в систему
+    #[cfg(any(target_os = "macos", windows))]
+    #[arg(long)]
+    background: bool,
     /// Каталог локальной сессии
     #[arg(long, global = true)]
     data_dir: Option<PathBuf>,
@@ -181,6 +185,8 @@ fn run() -> Result<()> {
             category,
             claim,
             dir.join("last-category.json"),
+            #[cfg(any(target_os = "macos", windows))]
+            cli.background,
         ),
         Action::Login => terminal(engine, Command::Login, None),
         Action::Watch {
@@ -297,6 +303,12 @@ mod tests {
     fn cli() {
         use clap::CommandFactory;
         Cli::command().debug_assert();
+        #[cfg(any(target_os = "macos", windows))]
+        {
+            let args = Cli::try_parse_from(["drops", "--background"]).unwrap();
+            assert!(args.command.is_none() && args.background);
+            assert!(!Cli::try_parse_from(["drops"]).unwrap().background);
+        }
         assert!(Cli::try_parse_from(["drops", "watch", "Dota 2", "--minutes", "0"]).is_err());
         assert!(Cli::try_parse_from(["drops", "watch", "Dota 2", "--claim"]).is_ok());
         assert!(Cli::try_parse_from(["drops"]).unwrap().command.is_none());

@@ -146,6 +146,15 @@ impl View {
             if enabled != self.notifications.is_enabled() {
                 self.notifications.set(enabled);
             }
+            rule(ui);
+            let name = "Автозапуск";
+            let caption = self.startup_error.as_deref().map_or(
+                ("Открывать Drops в фоне при входе в систему", MUTED),
+                |error| (error, CORAL),
+            );
+            row(ui, Icon::Power, name, caption, 36., |ui, rect| {
+                widgets::switch(ui, rect, &mut self.autostart, name)
+            });
         });
 
         group(ui, "О приложении", |ui| {
