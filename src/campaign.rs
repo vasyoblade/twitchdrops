@@ -31,6 +31,68 @@ pub struct Window {
     pub end: Option<DateTime<Utc>>,
 }
 
+/// The earliest a timed drop can start earning minutes, assuming earlier
+/// rewards are claimed promptly. This never authorizes a claim.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Unlock {
+    #[default]
+    Now,
+    After(DateTime<Utc>),
+    Blocked,
+}
+
+impl Reward {
+    pub fn estimated_at(&self, observed: DateTime<Utc>) -> Option<DateTime<Utc>> {
+        if self.claimed || self.ready() || self.current >= self.required {
+            return None;
+        }
+        let start = match self.unlock {
+            Unlock::Now => observed,
+            Unlock::After(at) => observed.max(at),
+            Unlock::Blocked => return None,
+        };
+        let minutes = i64::try_from(self.required - self.current).ok()?;
+        start.checked_add_signed(chrono::TimeDelta::try_minutes(minutes)?)
+    }
+}
+
+// Independent drops earn minutes together. Only explicit dependencies delay
+// the start, and parallel prerequisites take as long as the slowest one.
+fn resolve_unlocks(rewards: &mut [Reward], waiting: &HashMap<&str, Vec<&str>>, now: DateTime<Utc>) {
+    let mut available = HashMap::new();
+    loop {
+        let before = available.len();
+        for reward in rewards.iter_mut() {
+            let id = reward.drop_id.as_str();
+            if available.contains_key(id) {
+                continue;
+            }
+            if reward.claimed || reward.ready() {
+                available.insert(id.to_owned(), now);
+                continue;
+            }
+            if let Some(ids) = waiting.get(id) {
+                let Some(start) = ids
+                    .iter()
+                    .try_fold(now, |at, id| Some(at.max(*available.get(*id)?)))
+                else {
+                    continue;
+                };
+                reward.unlock = Unlock::After(start);
+            }
+            if let Some(at) = reward.estimated_at(now)
+                && reward.window.end.is_none_or(|end| at < end)
+            {
+                available.insert(id.to_owned(), at);
+            }
+        }
+        // Missing, expired or circular prerequisites stay blocked.
+        if available.len() == before {
+            break;
+        }
+    }
+}
+
 impl Window {
     // A drop can occupy just one day of a longer campaign. Respect both limits.
     fn intersect(&self, item: &Value) -> Option<Self> {
@@ -170,6 +232,7 @@ fn reward_card(
                 .min(required)
         },
         required,
+        unlock: Unlock::Now,
         claimed,
         claim_id: None,
         needs_instance: false,
@@ -538,6 +601,7 @@ fn campaign(
             .filter_map(|d| d["id"].as_str()),
     );
     let mut has_current_inventory = false;
+    let mut waiting = HashMap::new();
     for (index, drop) in drops.iter().chain(missing).enumerate() {
         let Some(id) = drop["id"].as_str() else {
             continue;
@@ -584,14 +648,23 @@ fn campaign(
                 has_current_inventory = true;
                 assign_instance(drop, &mut reward, &claimed, None);
             }
-            let prerequisites_met = unlocked(
-                drop,
-                if supplemental {
-                    &past_claimed
-                } else {
-                    &claimed
-                },
-            );
+            let received = if supplemental {
+                &past_claimed
+            } else {
+                &claimed
+            };
+            let prerequisites_met = unlocked(drop, received);
+            if !linked || !useful {
+                reward.unlock = Unlock::Blocked;
+            } else if !prerequisites_met {
+                reward.unlock = Unlock::Blocked;
+                let ids = list(&drop["preconditionDrops"])
+                    .iter()
+                    .map(|p| p["id"].as_str().unwrap_or_default())
+                    .filter(|id| !received.contains(id))
+                    .collect();
+                waiting.insert(id, ids);
+            }
             result.active |= linked && useful && prerequisites_met && reward.current < required;
             result.rewards.push(reward);
             continue;
@@ -623,6 +696,9 @@ fn campaign(
             period: campaign_period,
             rewards: Vec::new(),
         });
+    }
+    if !waiting.is_empty() {
+        resolve_unlocks(&mut result.rewards, &waiting, now);
     }
     result
         .rewards
@@ -762,6 +838,44 @@ mod tests {
         let c = parse(&data, &[], "bg3", now()).pop().unwrap();
         assert!(c.active && !c.rewards[1].ready() && c.rewards[1].claimed);
         assert_eq!(c.rewards[1].current, 10);
+    }
+
+    #[test]
+    fn forecast_resolves_out_of_order_chains_without_summing_parallel_drops() {
+        let mut item = sample();
+        item["timeBasedDrops"] = json!([
+            {"id":"final", "requiredMinutesWatched":5, "preconditionDrops":[{"id":"second"}]},
+            {"id":"second", "requiredMinutesWatched":30, "preconditionDrops":[{"id":"a"},{"id":"b"}]},
+            {"id":"a", "requiredMinutesWatched":10, "self":{"currentMinutesWatched":6}},
+            {"id":"b", "requiredMinutesWatched":20, "self":{"currentMinutesWatched":13}},
+            {"id":"loop", "requiredMinutesWatched":1, "preconditionDrops":[{"id":"loop"}]},
+            {"id":"missing", "requiredMinutesWatched":1, "preconditionDrops":[{"id":"absent"}]}
+        ]);
+        let items = parse(&json!({}), &[item], "bg3", now());
+        let rewards = &items[0].rewards;
+        let minutes = |index: usize| {
+            rewards[index]
+                .estimated_at(now())
+                .map(|at| (at - now()).num_minutes())
+        };
+        assert_eq!([minutes(2), minutes(3)], [Some(4), Some(7)]);
+        assert_eq!([minutes(1), minutes(0)], [Some(37), Some(42)]);
+        assert_eq!([minutes(4), minutes(5)], [None, None]);
+        assert!(rewards.iter().all(|r| !r.ready() && !r.claimed));
+    }
+
+    #[test]
+    fn forecast_does_not_unlock_a_chain_when_the_first_drop_expires_too_soon() {
+        let mut item = sample();
+        item["timeBasedDrops"][1]["self"]["currentMinutesWatched"] = json!(5);
+        item["timeBasedDrops"][1]["endAt"] = json!("2026-04-02T00:05:00Z");
+        let items = parse(&json!({}), &[item], "bg3", now());
+        let second = items[0]
+            .rewards
+            .iter()
+            .find(|r| r.drop_id == "second")
+            .unwrap();
+        assert_eq!(second.estimated_at(now()), None);
     }
 
     #[test]
