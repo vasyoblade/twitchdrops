@@ -401,6 +401,47 @@ mod tests {
     }
 
     #[test]
+    fn typed_logins_are_selectable_when_twitch_fails_or_returns_no_matches() {
+        use crate::gui::{channels::Mode, probe::Probe};
+        use eframe::egui::{CentralPanel, Event};
+
+        for mode in [Mode::Manual, Mode::Pool] {
+            let mut probe = Probe::new(480., 492.);
+            let mut lookup = Lookup::default();
+            lookup.reset();
+            let state = Snapshot::default();
+            let mut draft = Preference {
+                mode,
+                ..Default::default()
+            };
+            let mut images = Thumbnails::default();
+            let mut draw = |lookup: &mut Lookup, ctx: &Context| {
+                CentralPanel::default().show(ctx, |ui| {
+                    lookup.show(ui, &state, &mut draft, &mut images);
+                });
+            };
+            probe.frame(vec![], |ctx| draw(&mut lookup, ctx));
+            probe.frame(vec![Event::Text("@New_User".into())], |ctx| {
+                draw(&mut lookup, ctx)
+            });
+            assert_eq!(lookup.query, "new_user");
+            let reply = if mode == Mode::Manual {
+                Err(anyhow::anyhow!("offline"))
+            } else {
+                Ok(vec![])
+            };
+            lookup.receive(("new_user".into(), reply));
+            probe.click("Указать логин", |ctx| draw(&mut lookup, ctx));
+            let expected = if mode == Mode::Manual {
+                ChannelChoice::Manual("new_user".into())
+            } else {
+                ChannelChoice::Pool(vec!["new_user".into()])
+            };
+            assert_eq!(draft.choice(), Ok(expected));
+        }
+    }
+
+    #[test]
     fn delayed_avatar_does_not_follow_a_streamer_switch() {
         let profile = Profile {
             login: "one".into(),
