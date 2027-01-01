@@ -110,6 +110,10 @@ fn install_recovery(ui: &mut Ui, saved: Option<&Path>) {
 }
 
 impl Updater {
+    pub(super) fn restarting(&self) -> bool {
+        matches!(self.state, State::Restarting)
+    }
+
     /// What is being done at the user's request and how much of it is complete.
     fn stage(&self) -> Option<(String, Option<f32>)> {
         Some(match &self.state {

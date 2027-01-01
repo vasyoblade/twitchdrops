@@ -3,7 +3,7 @@ use ab_glyph::{Font, FontRef, PxScale, ScaleFont, point};
 use eframe::CreationContext;
 use windows_sys::{
     Win32::{
-        Foundation::{HWND, LPARAM, LRESULT, WPARAM},
+        Foundation::{HWND, LPARAM, LRESULT, POINT, WPARAM},
         UI::{
             Shell::{
                 DefSubclassProc, NIF_ICON, NIF_MESSAGE, NIF_SHOWTIP, NIF_TIP, NIM_ADD, NIM_DELETE,
@@ -11,8 +11,11 @@ use windows_sys::{
                 RemoveWindowSubclass, SetWindowSubclass, Shell_NotifyIconW,
             },
             WindowsAndMessaging::{
-                CreateIcon, DestroyIcon, IsIconic, PostMessageW, RegisterWindowMessageW,
-                SW_RESTORE, SetForegroundWindow, ShowWindow, WM_APP, WM_LBUTTONUP, WM_NCDESTROY,
+                AppendMenuW, CreateIcon, CreatePopupMenu, DestroyIcon, DestroyMenu, GetCursorPos,
+                IsIconic, MF_STRING, PostMessageW, RegisterWindowMessageW, SW_RESTORE, SW_SHOW,
+                SetForegroundWindow, ShowWindow, TPM_NONOTIFY, TPM_RETURNCMD, TPM_RIGHTBUTTON,
+                TrackPopupMenu, WM_APP, WM_CONTEXTMENU, WM_LBUTTONUP, WM_NCDESTROY, WM_NULL,
+                WM_RBUTTONUP,
             },
         },
     },
@@ -54,9 +57,9 @@ impl Indicator {
         }
     }
 
-    pub(super) fn update(&mut self, item: Option<&Item>) {
+    pub(super) fn update(&mut self, item: Option<&Item>) -> bool {
         if self.hwnd.is_null() {
-            return;
+            return false;
         }
         let mut data = NOTIFYICONDATAW {
             cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -67,7 +70,7 @@ impl Indicator {
         let Some(item) = item else {
             // SAFETY: the HWND and icon ID identify this app's icon.
             unsafe { Shell_NotifyIconW(NIM_DELETE, &data) };
-            return;
+            return false;
         };
         data.uFlags = NIF_ICON | NIF_TIP | NIF_MESSAGE | NIF_SHOWTIP;
         data.uCallbackMessage = TRAY;
@@ -87,13 +90,16 @@ impl Indicator {
                 pixels.as_ptr().cast(),
             );
             if data.hIcon.is_null() {
-                return;
+                return false;
             }
-            if Shell_NotifyIconW(NIM_MODIFY, &data) == 0 && Shell_NotifyIconW(NIM_ADD, &data) != 0 {
+            let mut visible = Shell_NotifyIconW(NIM_MODIFY, &data) != 0;
+            if !visible && Shell_NotifyIconW(NIM_ADD, &data) != 0 {
+                visible = true;
                 data.Anonymous.uVersion = NOTIFYICON_VERSION_4;
                 Shell_NotifyIconW(NIM_SETVERSION, &data);
             }
             DestroyIcon(data.hIcon);
+            visible
         }
     }
 }
@@ -104,6 +110,41 @@ impl Drop for Indicator {
         if !self.hwnd.is_null() {
             // SAFETY: the same window thread, callback and ID as in new().
             unsafe { RemoveWindowSubclass(self.hwnd, Some(callback), 1) };
+        }
+    }
+}
+
+/// Return Some(true) to quit, Some(false) to open, None on dismissal.
+fn menu(hwnd: HWND) -> Option<bool> {
+    // SAFETY: invoked on the owning thread with our live window. All text
+    // is NUL terminated, and the popup is destroyed before returning.
+    unsafe {
+        let mut point = POINT::default();
+        if GetCursorPos(&mut point) == 0 {
+            return None;
+        }
+        let popup = CreatePopupMenu();
+        if popup.is_null() {
+            return None;
+        }
+        AppendMenuW(popup, MF_STRING, 1, w!("Открыть Drops"));
+        AppendMenuW(popup, MF_STRING, 2, w!("Завершить Drops"));
+        SetForegroundWindow(hwnd);
+        let selection = TrackPopupMenu(
+            popup,
+            TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            point.x,
+            point.y,
+            0,
+            hwnd,
+            std::ptr::null(),
+        );
+        PostMessageW(hwnd, WM_NULL, 0, 0);
+        DestroyMenu(popup);
+        match selection {
+            1 => Some(false),
+            2 => Some(true),
+            _ => None,
         }
     }
 }
@@ -120,14 +161,22 @@ unsafe extern "system" fn callback(
     // unrelated messages, including Explorer's TaskbarCreated broadcast.
     unsafe {
         if msg == TRAY {
-            if matches!(
-                lp as u32 & 0xffff,
-                NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP
-            ) {
-                if IsIconic(hwnd) != 0 {
-                    ShowWindow(hwnd, SW_RESTORE);
-                }
+            let action = match lp as u32 & 0xffff {
+                NIN_SELECT | NIN_KEYSELECT | WM_LBUTTONUP => Some(false),
+                WM_CONTEXTMENU | WM_RBUTTONUP => menu(hwnd),
+                _ => None,
+            };
+            if let Some(quit) = action {
+                ShowWindow(
+                    hwnd,
+                    if IsIconic(hwnd) != 0 {
+                        SW_RESTORE
+                    } else {
+                        SW_SHOW
+                    },
+                );
                 SetForegroundWindow(hwnd);
+                super::reopened(quit);
             }
             return 0;
         }
@@ -170,6 +219,7 @@ fn badge(stage: Stage) -> [[u8; 4]; SIDE * SIDE] {
             };
             (label, [134, 60, 244])
         }
+        Stage::Idle => ("D".into(), [134, 60, 244]),
         Stage::Ready => ("✓".into(), [0, 140, 106]),
         Stage::Waiting => ("…".into(), [83, 78, 113]),
         Stage::Error => ("!".into(), [198, 41, 80]),
