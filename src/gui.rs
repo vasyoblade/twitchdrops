@@ -510,11 +510,12 @@ impl View {
 
     fn page(&mut self, ui: &mut Ui, strip: Strip, state: &Snapshot) -> Option<Command> {
         let area = ui.max_rect();
-        let (bar, body) = area.split_top_bottom_at_y(area.top() + strip.height);
-        window::drag(ui, bar);
         if self.page == Page::Session && self.active.is_none() {
             self.page = Page::New;
         }
+        let top_pad = if self.page == Page::Session { 12. } else { 0. };
+        let (bar, body) = area.split_top_bottom_at_y(area.top() + top_pad + strip.height);
+        window::drag(ui, bar);
         let mut action = None;
         if self.page == Page::Session {
             // Stay clear of the sidebar button and the window buttons.
@@ -522,7 +523,7 @@ impl View {
             let left =
                 (area.left() + margin).max(ui.ctx().content_rect().left() + strip.leading + 40.);
             let right = bar.right() - (strip.trailing + 12.).max(margin);
-            let y = bar.top() + strip.center;
+            let y = bar.top() + top_pad + strip.center;
             let bar = Rect::from_min_max(pos2(left, y - 16.), pos2(right, y + 16.));
             action = widgets::inside(ui, bar, widgets::from_right(), |ui| {
                 self.session_bar(ui, state)
@@ -530,9 +531,12 @@ impl View {
         }
         let page = self.page;
         ui.scope_builder(UiBuilder::new().id_salt(page as u8).max_rect(body), |ui| {
+            let divider = Stroke::new(1.0_f32, LINE);
             let scroll = ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
+                    // ScrollArea adds a paint margin that would bleed into the fixed header.
+                    ui.shrink_clip_rect(body.with_min_y(body.top() + divider.width));
                     let width: f32 = match page {
                         Page::Session => 780.,
                         Page::New => catalog::width(body.height()),
@@ -554,10 +558,9 @@ impl View {
                     });
                     action = next.inner.or(action.take());
                 });
-            // Without a line the page would look cut off under the strip.
             if scroll.state.offset.y > 0. {
-                let line = Stroke::new(1.0_f32, LINE);
-                ui.painter().hline(body.x_range(), body.top() + 0.5, line);
+                ui.painter()
+                    .hline(body.x_range(), body.top() + divider.width / 2., divider);
             }
         });
         action
@@ -963,6 +966,49 @@ mod tests {
         view.category.text = "Rust".into();
         let output = probe.frame(vec![], |ctx| _ = view.show(ctx, &signed_in()));
         assert!(labels(&output, reason).is_empty());
+    }
+
+    #[test]
+    fn scrolled_channel_is_clipped_below_the_session_divider() {
+        let mut probe = Probe::new(780., 492.);
+        let mut view = view(&probe);
+        view.active = Some("rust".into());
+        view.page = Page::Session;
+        let state = Snapshot {
+            channel: Some("example_channel".into()),
+            rewards: vec![Reward::default(); 10],
+            ..running("rust")
+        };
+        let mut draw = |ctx: &Context| assert!(view.show(ctx, &state).is_none());
+        let first = probe.frame(vec![], &mut draw);
+        let cursor = labels(&first, "example_channel")[0].center();
+        for _ in 0..4 {
+            let wheel = egui::Event::MouseWheel {
+                unit: egui::MouseWheelUnit::Point,
+                delta: vec2(0., -6.),
+                modifiers: Modifiers::NONE,
+            };
+            probe.frame(vec![egui::Event::PointerMoved(cursor), wheel], &mut draw);
+        }
+        let output = probe.frame(vec![], draw);
+        let divider = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                egui::Shape::LineSegment { points, stroke }
+                    if points[0].x == sidebar::WIDTH && points[0].y == points[1].y =>
+                {
+                    Some(points[0].y + stroke.width / 2.)
+                }
+                _ => None,
+            })
+            .expect("scroll divider");
+        let channel = output.shapes.iter().find(|s| {
+            matches!(&s.shape, egui::Shape::Text(t) if t.galley.text() == "example_channel")
+        }).expect("channel still partly visible");
+        let bounds = channel.shape.visual_bounding_rect();
+        assert!(bounds.top() < divider && bounds.bottom() > divider);
+        assert!(channel.clip_rect.top() >= divider);
     }
 
     #[test]
