@@ -1,4 +1,6 @@
 //! Reward tiles of the current campaigns, then the days to come and the past ones.
+mod forecast;
+
 use std::time::Duration;
 
 use chrono::{DateTime, Datelike, Local, Utc};
@@ -406,18 +408,25 @@ fn grid(
         r.name.contains('\n') || line(ui, &r.name, heading_font(13.5), WHITE, width).elided
     });
     let height = if multiline { TILE.y } else { TILE.y - 13. };
+    let forecasts = forecast::for_group(state, rewards, period, Utc::now());
+    let row_height = height + if forecasts.is_empty() { 0. } else { 21. };
     let rows = rewards.len().div_ceil(columns) as f32;
-    let size = vec2(ui.available_width(), rows * (height + GAP) - GAP);
+    let size = vec2(ui.available_width(), rows * (row_height + GAP) - GAP);
     let (rect, area) = ui.allocate_exact_size(size, Sense::hover());
     let mut action = None;
     for (i, reward) in rewards.iter().enumerate() {
         let (row, column) = ((i / columns) as f32, (i % columns) as f32);
-        let corner = rect.min + vec2(column * (width + GAP), row * (height + GAP));
-        let cell = Rect::from_min_size(corner, vec2(width, height));
+        let corner = rect.min + vec2(column * (width + GAP), row * (row_height + GAP));
+        let cell = Rect::from_min_size(corner, vec2(width, row_height));
         if !ui.is_rect_visible(cell) {
             continue;
         }
-        let response = ui.interact(cell, area.id.with(i), Sense::hover());
+        let id = area.id.with(i);
+        let tile_bottom = cell.top() + height;
+        if let Some(Some(estimate)) = forecasts.get(i) {
+            estimate.show(ui, cell.with_min_y(tile_bottom), id.with("estimate"));
+        }
+        let response = ui.interact(cell.with_max_y(tile_bottom), id, Sense::hover());
         let enabled = !state.claiming && !state.busy;
         if tile(ui, response, reward, period, enabled, thumbnails)
             && let Some(id) = &reward.claim_id

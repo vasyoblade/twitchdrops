@@ -9,6 +9,7 @@ pub struct Reward {
     pub image_urls: Vec<String>,
     pub current: u64,
     pub required: u64,
+    pub unlock: campaign::Unlock,
     pub claimed: bool,
     pub claim_id: Option<String>,
     pub needs_instance: bool,
@@ -42,6 +43,7 @@ pub struct Snapshot {
     pub device_code: Option<String>,
     pub busy: bool,
     pub running: bool,
+    pub stalled: bool,
     #[cfg(target_os = "macos")]
     pub sleep: crate::power::Status,
     // Identifies the game of these rewards even before Twitch returns its name.
