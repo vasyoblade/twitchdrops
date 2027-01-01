@@ -87,7 +87,12 @@ impl View {
         state: &Snapshot,
     ) -> Option<Command> {
         let area = ui.max_rect();
-        ui.painter().rect_filled(area, 0, SIDEBAR);
+        let fill = if self.page == Page::New {
+            Color32::from_rgb(31, 31, 35)
+        } else {
+            SIDEBAR
+        };
+        ui.painter().rect_filled(area, 0, fill);
         ui.painter().vline(
             area.right() - 0.5,
             area.y_range(),
@@ -249,6 +254,7 @@ impl View {
                 self.page = Page::Session;
             } else {
                 self.category.select(game);
+                self.catalog.show_recent();
                 self.page = Page::New;
             }
         }

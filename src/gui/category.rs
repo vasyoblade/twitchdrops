@@ -6,19 +6,22 @@ use std::{
 };
 
 use eframe::egui::{
-    Align, Context, CursorIcon, FontId, Id, Key, Layout, Margin, Modifiers, Popup,
-    PopupCloseBehavior, Rect, Response, ScrollArea, Sense, TextEdit, TextureHandle, Ui, WidgetInfo,
-    WidgetType, pos2,
+    Align, Color32, Context, CornerRadius, CursorIcon, FontId, Id, Key, Label, Layout, Margin,
+    Modifiers, Popup, PopupCloseBehavior, Rect, Response, ScrollArea, Sense, Stroke, StrokeKind,
+    TextEdit, TextureHandle, Ui, WidgetInfo, WidgetType, pos2,
     text::{CCursor, CCursorRange, LayoutJob},
     vec2,
 };
 
-use super::{BORDER, FAINT, Icon, LILAC, MUTED, Thumbnails, VIOLET, WHITE, text, widgets};
+use super::{BORDER, CATALOG_BG, Icon, LILAC, MUTED, Thumbnails, VIOLET, WHITE, text, widgets};
 use crate::search::{Game, Search};
 use crate::{api, twitch};
 
 const DELAY: Duration = Duration::from_millis(250);
 const CATEGORY_URL: &str = "https://twitch.tv/directory/category/";
+const HEIGHT: f32 = 36.;
+const SEARCH_BORDER: Color32 = Color32::from_rgb(72, 72, 75);
+const SEARCH_FILL: Color32 = Color32::from_rgb(50, 50, 53);
 type Reply = (String, anyhow::Result<Vec<Game>>);
 
 #[derive(Default)]
@@ -229,20 +232,14 @@ impl CategoryField {
         })
     }
 
-    /// The search line. Its suggestions open under `card`, which holds the field.
     /// Returns whether Enter was pressed to start the game.
-    pub fn show(
-        &mut self,
-        ui: &mut Ui,
-        editing: bool,
-        card: Rect,
-        thumbnails: &mut Thumbnails,
-    ) -> bool {
+    pub fn show(&mut self, ui: &mut Ui, editing: bool, thumbnails: &mut Thumbnails) -> bool {
         let id = Id::new("game-search");
         if !editing {
             self.open = false;
         }
         let mut choice = None;
+        let previous = self.highlighted;
         if editing && ui.memory(|m| m.has_focus(id)) {
             if self.open {
                 choice = self.keyboard(ui);
@@ -250,47 +247,77 @@ impl CategoryField {
                 self.begin();
             }
         }
-        let input = ui.add_enabled(
-            editing,
-            TextEdit::singleline(&mut self.text)
+        let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEIGHT), Sense::hover());
+        let field = rect.with_max_x(rect.right() - HEIGHT);
+        let button = rect.with_min_x(field.right());
+        let corners = CornerRadius {
+            nw: 6,
+            sw: 6,
+            ..CornerRadius::ZERO
+        };
+        ui.painter().rect_filled(field, corners, CATALOG_BG);
+        let input = widgets::inside(ui, field, widgets::from_left(), |ui| {
+            if !editing {
+                ui.disable();
+            }
+            let edit = TextEdit::singleline(&mut self.text)
                 .id(id)
                 .frame(false)
-                .font(FontId::proportional(16.))
+                .font(FontId::proportional(14.))
                 .desired_width(f32::INFINITY)
-                .hint_text(text("Название игры или ссылка", 16., FAINT))
+                .min_size(vec2(0., HEIGHT))
+                .vertical_align(Align::Center)
+                .hint_text(text("Поиск игр", 14., MUTED))
                 .char_limit(200)
                 .margin(Margin {
-                    left: 40,
-                    right: 38,
-                    top: 12,
-                    bottom: 12,
-                }),
-        );
-        Icon::Search.paint(
-            ui.painter(),
-            input.rect.left_center() + vec2(20., 0.),
-            18.,
-            if input.has_focus() { LILAC } else { MUTED },
-        );
-        if self.focus {
+                    left: 14,
+                    right: 34,
+                    ..Margin::ZERO
+                })
+                .show(ui);
+            if edit.galley.size().x > edit.text_clip_rect.width()
+                && !edit.response.has_focus()
+                && !self.text.contains("://")
+            {
+                edit.response.on_hover_text(&self.text)
+            } else {
+                edit.response
+            }
+        });
+        let search = widgets::inside(ui, button, widgets::from_left(), |ui| {
+            if !editing {
+                ui.disable();
+            }
+            search_button(ui)
+        });
+        if editing && (self.focus || search.clicked()) {
             self.focus = false;
             input.request_focus();
         }
+        let border = if input.has_focus() || search.has_focus() {
+            LILAC
+        } else {
+            SEARCH_BORDER
+        };
+        ui.painter()
+            .rect_stroke(field, corners, Stroke::new(2., border), StrokeKind::Inside);
+        let clicked = input.clicked() || search.clicked();
         if input.changed() {
             self.selected = None;
             self.save_failed = false;
             self.begin();
             choice = None;
-        } else if input.clicked() && !self.open && editing {
+        } else if clicked && !self.open && editing {
             self.begin();
         }
-        let submit = input.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+        let submit = editing
+            && input.lost_focus()
+            && ui.input_mut(|i| i.consume_key(Modifiers::NONE, Key::Enter));
         if submit {
             self.open = false;
         }
         if editing && !self.text.is_empty() {
-            let spot =
-                Rect::from_center_size(input.rect.right_center() - vec2(20., 0.), vec2(28., 28.));
+            let spot = Rect::from_center_size(field.right_center() - vec2(18., 0.), vec2(28., 28.));
             let clear = widgets::inside(ui, spot, widgets::from_left(), |ui| {
                 widgets::icon_button(ui, Icon::Close, "Очистить")
             });
@@ -299,19 +326,19 @@ impl CategoryField {
             }
         }
         let mut open = self.open;
-        // Scroll a long list instead of letting it slide up over the field.
-        let below = ui.ctx().content_rect().bottom() - card.bottom() - 28.;
-        let height = below.clamp(96., 380.);
+        // Reserve space for the popup's gap, frame and bottom margin.
+        let below = ui.ctx().content_rect().bottom() - rect.bottom() - 28.;
+        let height = below.clamp(46., 4. * 48. - 2.);
         Popup::from_response(&input)
+            .anchor(rect)
             .open_bool(&mut open)
             .close_behavior(PopupCloseBehavior::CloseOnClickOutside)
             .frame(widgets::floating(5))
-            .anchor(card)
             .gap(6.)
-            .width(card.width())
+            .width(rect.width())
             .layout(Layout::top_down_justified(Align::Min))
             .show(|ui| {
-                ui.set_width(card.width() - 12.);
+                ui.set_width(rect.width() - 12.);
                 ui.spacing_mut().item_spacing.y = 2.;
                 if self.games.is_empty() {
                     let label = if self.loading {
@@ -324,7 +351,7 @@ impl CategoryField {
                     ui.add_space(4.);
                     ui.horizontal(|ui| {
                         ui.add_space(8.);
-                        ui.label(text(label, 14., MUTED));
+                        ui.add(Label::new(text(label, 14., MUTED)).wrap());
                     });
                     ui.add_space(4.);
                 }
@@ -349,13 +376,16 @@ impl CategoryField {
                                 .as_deref()
                                 .and_then(|url| thumbnails.get(url));
                             let row = suggestion(ui, &label, cover.as_ref(), selected);
+                            if selected && previous != self.highlighted {
+                                row.scroll_to_me(None);
+                            }
                             if row.clicked() {
                                 choice = Some(i);
                             }
                         }
                     });
             });
-        self.open = open || (self.open && input.clicked());
+        self.open = open || (self.open && clicked);
         if let Some(game) = choice.and_then(|i| self.games.get(i)).cloned() {
             self.select(game);
             self.open = false;
@@ -371,6 +401,24 @@ impl CategoryField {
         }
         submit
     }
+}
+
+fn search_button(ui: &mut Ui) -> Response {
+    let (rect, response) = ui.allocate_exact_size(vec2(HEIGHT, HEIGHT), Sense::click());
+    response.widget_info(|| WidgetInfo::labeled(WidgetType::Button, ui.is_enabled(), "Поиск игр"));
+    let fill = if response.hovered() || response.has_focus() {
+        SEARCH_BORDER
+    } else {
+        SEARCH_FILL
+    };
+    let corners = CornerRadius {
+        ne: 6,
+        se: 6,
+        ..CornerRadius::ZERO
+    };
+    ui.painter().rect_filled(rect, corners, fill);
+    Icon::Search.paint(ui.painter(), rect.center(), 18., WHITE);
+    response.on_hover_cursor(CursorIcon::PointingHand)
 }
 
 fn suggestion(ui: &mut Ui, title: &str, cover: Option<&TextureHandle>, selected: bool) -> Response {
@@ -411,7 +459,104 @@ fn suggestion(ui: &mut Ui, title: &str, cover: Option<&TextureHandle>, selected:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use eframe::egui::{CentralPanel, ColorImage, Frame, Pos2, RawInput, Shape, TextureOptions};
+    use crate::gui::probe::{Probe, click, labels};
+    use eframe::egui::{
+        CentralPanel, ColorImage, Event, Frame, Pos2, RawInput, Shape, TextureOptions,
+    };
+
+    #[test]
+    fn compact_header_reopens_search_and_clears_a_long_game_name() {
+        let mut probe = Probe::new(210., 320.);
+        let mut field = CategoryField::default();
+        let mut thumbnails = Thumbnails::default();
+        let mut frame = |field: &mut CategoryField, events| {
+            probe.frame(events, |ctx| {
+                CentralPanel::default().frame(Frame::NONE).show(ctx, |ui| {
+                    let header = Rect::from_min_size(Pos2::ZERO, vec2(210., 36.));
+                    widgets::inside(ui, header, widgets::from_left(), |ui| {
+                        assert!(!field.show(ui, true, &mut thumbnails));
+                        assert_eq!(ui.min_rect(), header);
+                    });
+                });
+            })
+        };
+        let output = frame(&mut field, vec![]);
+        assert_eq!(labels(&output, "Поиск игр").len(), 1);
+        let game = Game {
+            name: "Escape from Tarkov: Arena".into(),
+            slug: "escape-from-tarkov-arena".into(),
+            cover_url: None,
+        };
+        field.select(game.clone());
+        let output = frame(&mut field, vec![]);
+        assert!(output.shapes.iter().any(
+            |s| matches!(&s.shape, Shape::Text(t) if t.galley.text() == game.name)
+                && s.clip_rect.right() < 142.
+        ));
+        frame(&mut field, click(pos2(192., 18.)));
+        assert!(field.open && field.loading);
+        assert_eq!(field.selected(), Some(&game));
+        frame(&mut field, vec![]);
+        frame(&mut field, click(pos2(156., 18.)));
+        assert!(field.text.is_empty() && field.selected().is_none() && !field.open);
+        frame(&mut field, vec![]);
+        assert!(probe.ctx.memory(|m| m.has_focus(Id::new("game-search"))));
+    }
+
+    #[test]
+    fn keyboard_scrolls_to_the_choice_and_enter_selects_before_submitting() {
+        let mut probe = Probe::new(360., 230.);
+        let mut field = CategoryField {
+            text: "Dot".into(),
+            focus: true,
+            ..Default::default()
+        };
+        field.begin();
+        let key = |key| Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        };
+        let mut thumbnails = Thumbnails::default();
+        let mut frame = |field: &mut CategoryField, events| {
+            let mut submit = false;
+            let output = probe.frame(events, |ctx| {
+                CentralPanel::default().show(ctx, |ui| {
+                    submit |= field.show(ui, true, &mut thumbnails);
+                    assert!(!ui.input(|i| i.key_pressed(Key::Enter)));
+                });
+            });
+            (submit, output)
+        };
+        frame(&mut field, vec![]);
+        assert!(!frame(&mut field, vec![key(Key::Enter)]).0);
+        let mut games: Vec<_> = (1..=6)
+            .map(|i| Game {
+                name: format!("Dot {i}"),
+                slug: format!("dot-{i}"),
+                cover_url: None,
+            })
+            .collect();
+        games.push(game());
+        field.receive(("Dot".into(), Ok(games)));
+        let visible = |output: &eframe::egui::FullOutput| {
+            output.shapes.iter().any(|s| {
+                matches!(&s.shape, Shape::Text(t) if t.galley.text() == "Dots")
+                    && s.clip_rect.contains_rect(s.shape.visual_bounding_rect())
+            })
+        };
+        assert!(!visible(&frame(&mut field, vec![]).1));
+        frame(&mut field, vec![key(Key::ArrowUp)]);
+        assert_eq!(field.highlighted, Some(6));
+        frame(&mut field, vec![]); // Finish the scroll animation.
+        assert!(visible(&frame(&mut field, vec![]).1));
+        assert!(!frame(&mut field, vec![key(Key::Enter)]).0);
+        assert_eq!(field.selected(), Some(&game()));
+        assert!(!field.open);
+        assert!(frame(&mut field, vec![key(Key::Enter)]).0);
+    }
 
     #[test]
     fn suggestions_keep_titles_aligned_and_paint_the_cover() {

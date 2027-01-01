@@ -11,8 +11,8 @@ use eframe::egui::{
 };
 use serde::{Deserialize, Serialize};
 
+mod catalog;
 mod category;
-mod composer;
 mod games;
 mod icon;
 mod login;
@@ -34,6 +34,8 @@ use icon::Icon;
 use thumbnails::Thumbnails;
 use window::Strip;
 
+const CATALOG_BG: Color32 = Color32::from_rgb(14, 14, 16);
+const TWITCH: Color32 = Color32::from_rgb(145, 71, 255);
 const BG: Color32 = Color32::from_rgb(23, 23, 30);
 const SIDEBAR: Color32 = Color32::from_rgb(34, 34, 45);
 const PANEL: Color32 = Color32::from_rgb(31, 31, 40);
@@ -186,6 +188,8 @@ impl eframe::App for App {
         if let Some(command) = action {
             self.send(command, snapshot.running);
             ctx.request_repaint();
+        } else if self.view.page == Page::New && self.view.catalog.request_due(&snapshot) {
+            self.engine.send(Command::LoadGames);
         }
         self.view.thumbnails.poll(ctx, &self.search.http);
         self.view.category.poll(ctx, &self.search);
@@ -310,6 +314,7 @@ struct View {
     active: Option<String>,
     sidebar: bool,
     category: CategoryField,
+    catalog: catalog::Catalog,
     games: Games,
     thumbnails: Thumbnails,
     claim: bool,
@@ -341,6 +346,7 @@ impl View {
             active: None,
             sidebar: true,
             category: CategoryField::default(),
+            catalog: catalog::Catalog::default(),
             games: Games::default(),
             thumbnails: Thumbnails::default(),
             claim: false,
@@ -386,6 +392,7 @@ impl View {
     fn new_game(&mut self) {
         self.page = Page::New;
         self.category.clear();
+        self.catalog.show_games();
     }
 
     fn show(&mut self, ctx: &Context, state: &Snapshot) -> Option<Command> {
@@ -395,11 +402,17 @@ impl View {
             self.keys(ctx);
         } else {
             self.active = None;
+            self.catalog = catalog::Catalog::default();
             self.page = Page::New;
         }
         let mut action = None;
+        let background = if signed_in && self.page == Page::New {
+            CATALOG_BG
+        } else {
+            BG
+        };
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG))
+            .frame(Frame::new().fill(background))
             .show(ctx, |ui| {
                 let area = ui.max_rect();
                 action = if signed_in {
@@ -517,8 +530,8 @@ impl View {
                 .auto_shrink([false, false])
                 .show(ui, |ui| {
                     let width: f32 = match page {
-                        Page::New => 560.,
                         Page::Session => 780.,
+                        Page::New => catalog::width(body.height()),
                         Page::Settings => 640.,
                     };
                     let width = width.min(ui.available_width() - 48.);
@@ -528,7 +541,7 @@ impl View {
                     );
                     let next = ui.scope_builder(UiBuilder::new().max_rect(column), |ui| {
                         let next = match page {
-                            Page::New => self.composer(ui, state),
+                            Page::New => self.categories(ui, state),
                             Page::Session => self.session(ui, state),
                             Page::Settings => self.settings(ui, state),
                         };
@@ -731,12 +744,71 @@ mod tests {
     }
 
     #[test]
+    fn category_tabs_and_pages_select_the_exact_game_before_starting() {
+        let mut probe = Probe::new(780., 492.);
+        let mut view = view(&probe);
+        let game = |n: u8| crate::twitch::DropGame {
+            game: Game {
+                name: format!("Game {n}"),
+                slug: format!("game--{n}"),
+                cover_url: None,
+            },
+            ends: None,
+        };
+        let mut state = signed_in();
+        state.games = Some(Ok((1..=5).map(game).collect::<Vec<_>>().into()));
+        view.games.add(game(8).game);
+        assert!(click(&mut probe, &mut view, &state, "Недавние").is_none());
+        let recent = probe.frame(vec![], |ctx| assert!(view.show(ctx, &state).is_none()));
+        assert!(labels(&recent, "Game 1").is_empty());
+        assert_eq!(labels(&recent, "Game 8").len(), 2);
+        assert!(click(&mut probe, &mut view, &state, "Игры с Drops").is_none());
+        let first = probe.frame(vec![], |ctx| assert!(view.show(ctx, &state).is_none()));
+        assert_eq!(labels(&first, "Game 1").len(), 1);
+        let arrow = labels(&first, "1 / 2")[0].right_center() + vec2(18., 0.);
+        probe.frame(probe::click(arrow), |ctx| {
+            assert!(view.show(ctx, &state).is_none())
+        });
+        assert!(click(&mut probe, &mut view, &state, "Game 5").is_none());
+        assert_eq!(view.category.selected(), Some(&game(5).game));
+        assert!(view.active.is_none());
+        let start = click(&mut probe, &mut view, &state, "Начать фарм");
+        assert!(
+            matches!(start, Some(Command::Start{category,..}) if crate::twitch::category(&category).unwrap()=="game--5")
+        );
+        assert_eq!(view.games.list[0].slug, "game--5");
+
+        state.running = true;
+        state.slug = "game--5".into();
+        view.page = Page::New;
+        assert!(click(&mut probe, &mut view, &state, "Открыть сессию").is_none());
+        assert_eq!(view.page, Page::Session);
+    }
+
+    #[test]
+    fn catalogue_polling_is_throttled_and_failure_does_not_block_manual_start() {
+        let mut probe = Probe::new(960., 666.);
+        let mut view = view(&probe);
+        let mut state = signed_in();
+        assert!(!view.catalog.request_due(&Snapshot::default()));
+        assert!(view.catalog.request_due(&state));
+        assert!(!view.catalog.request_due(&state));
+        state.games = Some(Err("offline".into()));
+        view.catalog.show_recent();
+        assert!(!view.catalog.request_due(&state));
+        view.catalog.show_games();
+        view.category.text = "Rust".into();
+        let start = click(&mut probe, &mut view, &state, "Начать фарм");
+        assert!(matches!(start,Some(Command::Start{category,..}) if category=="Rust"));
+    }
+
+    #[test]
     fn a_game_can_be_started_switched_and_stopped_at_minimum_window_size() {
         let mut probe = Probe::new(window::MIN_SIZE.x, window::MIN_SIZE.y);
         let mut view = view(&probe);
         let probe = &mut probe;
         view.category.text = "Escape from Tarkov".into();
-        assert!(click(probe, &mut view, &signed_in(), "Автосбор").is_none());
+        assert!(click(probe, &mut view, &signed_in(), "Автосбор наград").is_none());
         assert!(view.claim);
         let started = click(probe, &mut view, &signed_in(), "Начать фарм");
         assert!(
@@ -749,6 +821,13 @@ mod tests {
         assert!(click(probe, &mut view, &state, "Новая игра").is_none());
         assert!(view.page == Page::New && view.category.text.is_empty());
         view.category.text = "Rust".into();
+        let output = probe.frame(vec![], |ctx| assert!(view.show(ctx, &state).is_none()));
+        let label = labels(&output, "Переключить")[0];
+        let visible = output.shapes.iter().any(|s| {
+            matches!(&s.shape, egui::Shape::Rect(r) if r.fill == TWITCH && r.rect.contains_rect(label)
+                && s.clip_rect.contains_rect(r.rect))
+        });
+        assert!(visible, "The switch button is cut off");
         let switched = click(probe, &mut view, &state, "Переключить");
         assert!(matches!(switched, Some(Command::Start { category, .. }) if category == "Rust"));
         assert_eq!(view.active.as_deref(), Some("rust"));
@@ -768,6 +847,23 @@ mod tests {
         };
         let resumed = click(probe, &mut view, &state, "Продолжить");
         assert!(matches!(resumed, Some(Command::Start { category, .. }) if category == "Rust"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn farm_switches_are_independent_and_shared_with_settings() {
+        let mut probe = Probe::new(window::MIN_SIZE.x, window::MIN_SIZE.y);
+        let mut view = view(&probe);
+        for (label, claim, awake) in [
+            ("Не давать Mac уснуть", false, true),
+            ("Автосбор наград", true, true),
+            ("Настройки", true, true),
+            ("Не давать Mac уснуть", true, false),
+            ("Автосбор наград", false, false),
+        ] {
+            assert!(click(&mut probe, &mut view, &signed_in(), label).is_none());
+            assert_eq!((view.claim, view.keep_awake), (claim, awake), "{label}");
+        }
     }
 
     #[test]

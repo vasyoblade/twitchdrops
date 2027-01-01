@@ -36,6 +36,7 @@ pub(super) fn inside<R>(
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Tone {
     Primary,
+    Start,
     Quiet,
     Danger,
     Good,
@@ -44,6 +45,7 @@ pub(super) enum Tone {
 impl Tone {
     fn colors(self) -> (Color32, Color32) {
         match self {
+            Self::Start => (super::TWITCH, Color32::WHITE),
             Self::Primary => (VIOLET, Color32::WHITE),
             Self::Quiet => (RAISED, WHITE),
             Self::Danger => (BG.lerp_to_gamma(CORAL, 0.16), CORAL),
@@ -80,7 +82,13 @@ pub(super) fn button(
     } else {
         0.
     };
-    let radius = if small { 8 } else { 10 };
+    let radius = if tone == Tone::Start {
+        6
+    } else if small {
+        8
+    } else {
+        10
+    };
     let p = ui.painter();
     p.rect_filled(rect, radius, fill.lerp_to_gamma(color, tint));
     if response.has_focus() {
@@ -120,15 +128,14 @@ pub(super) fn icon_button(ui: &mut Ui, icon: Icon, hint: &str) -> Response {
         .on_hover_text(hint)
 }
 
-/// A setting that fits into a row of buttons.
-pub(super) fn chip(ui: &mut Ui, value: &mut bool, icon: Icon, label: &str) -> Response {
-    let galley = ui.painter().layout_no_wrap(
-        label.to_owned(),
-        FontId::proportional(13.),
-        Color32::PLACEHOLDER,
+/// The label and the switch make up one keyboard and pointer target.
+pub(super) fn switch(ui: &mut Ui, row: Rect, value: &mut bool, label: &str) -> Response {
+    let rect = Rect::from_center_size(ui.max_rect().center(), vec2(36., 22.));
+    let mut response = ui.interact(
+        row,
+        ui.make_persistent_id(("switch", label)),
+        Sense::click(),
     );
-    let size = vec2(galley.size().x + 41., 32.);
-    let (rect, mut response) = ui.allocate_exact_size(size, Sense::click());
     if response.clicked() {
         *value = !*value;
         response.mark_changed();
@@ -136,37 +143,17 @@ pub(super) fn chip(ui: &mut Ui, value: &mut bool, icon: Icon, label: &str) -> Re
     response
         .widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *value, label));
     let t = ui.ctx().animate_bool_with_time(response.id, *value, 0.14);
-    let hover = response.hovered() || response.has_focus();
-    let idle = if hover { RAISED } else { PANEL };
-    let color = if hover { WHITE } else { MUTED }.lerp_to_gamma(LILAC, t);
     let p = ui.painter();
-    p.rect(
+    let fill = BORDER.lerp_to_gamma(VIOLET, t);
+    p.rect_filled(
         rect,
-        10,
-        idle.lerp_to_gamma(PANEL.lerp_to_gamma(VIOLET, 0.24), t),
-        Stroke::new(
-            1.0_f32,
-            BORDER.lerp_to_gamma(BORDER.lerp_to_gamma(VIOLET, 0.6), t),
-        ),
-        StrokeKind::Inside,
+        11,
+        if response.hovered() {
+            fill.lerp_to_gamma(WHITE, 0.12)
+        } else {
+            fill
+        },
     );
-    icon.paint(p, rect.left_center() + vec2(18., 0.), 15., color);
-    let origin = rect.left_center() + vec2(30., -galley.size().y / 2.);
-    p.galley(origin, galley, color);
-    response.on_hover_cursor(CursorIcon::PointingHand)
-}
-
-pub(super) fn switch(ui: &mut Ui, value: &mut bool, label: &str) -> Response {
-    let (rect, mut response) = ui.allocate_exact_size(vec2(36., 22.), Sense::click());
-    if response.clicked() {
-        *value = !*value;
-        response.mark_changed();
-    }
-    response
-        .widget_info(|| WidgetInfo::selected(WidgetType::Checkbox, ui.is_enabled(), *value, label));
-    let t = ui.ctx().animate_bool_with_time(response.id, *value, 0.14);
-    let p = ui.painter();
-    p.rect_filled(rect, 11, BORDER.lerp_to_gamma(VIOLET, t));
     if response.has_focus() {
         p.rect_stroke(
             rect.expand(2.),

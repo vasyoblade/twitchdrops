@@ -35,6 +35,8 @@ impl Reward {
 #[derive(Clone, Default, Debug)]
 pub struct Snapshot {
     pub account: Option<String>,
+    pub games: Option<std::result::Result<Arc<[twitch::DropGame]>, String>>,
+    pub games_limited: bool,
     // A saved sign-in that Twitch hasn't confirmed, for example while offline.
     pub can_restore: bool,
     pub device_code: Option<String>,
@@ -230,6 +232,7 @@ pub enum Command {
     Login,
     Logout,
     Restore,
+    LoadGames,
     Start { category: String, claim: bool },
     AutoClaim(bool),
     Refresh,
@@ -246,7 +249,11 @@ impl Command {
 
     // These leave the current session and channel in place.
     fn keeps_session(&self) -> bool {
-        self.is_claim() || matches!(self, Self::AutoClaim(_) | Self::Refresh | Self::Preview(_))
+        self.is_claim()
+            || matches!(
+                self,
+                Self::AutoClaim(_) | Self::Refresh | Self::Preview(_) | Self::LoadGames
+            )
     }
 }
 
@@ -472,6 +479,19 @@ fn worker(
                         wait = job.check_now(&mut state);
                     }
                 }
+                Command::LoadGames => {
+                    state.games = None;
+                    state.games_limited = false;
+                    publish(&mut state, &shared, &api);
+                    state.games = Some(match api.drop_games(|| cancel.load(Ordering::Acquire)) {
+                        Ok((games, limited)) => {
+                            state.games_limited = limited;
+                            Ok(games.into())
+                        }
+                        Err(err) => Err(format!("{err:#}")),
+                    });
+                    wait = wait.saturating_sub(waiting_since.elapsed());
+                }
                 Command::Preview(id) => {
                     wait = wait.saturating_sub(waiting_since.elapsed());
                     if api.account.is_none()
@@ -568,6 +588,8 @@ fn worker(
                             Ok(slug) => {
                                 api.bytes = 0;
                                 state = Snapshot {
+                                    games: state.games.take(),
+                                    games_limited: state.games_limited,
                                     slug: slug.clone(),
                                     category,
                                     running: true,
@@ -1100,15 +1122,18 @@ mod tests {
             category: "Rust".into(),
             claim: false,
         });
+        assert!(Command::LoadGames.keeps_session());
+        engine.send(Command::LoadGames);
         let start = Instant::now();
         let state = loop {
             let state = engine.snapshot();
-            if state.error.is_some() || start.elapsed() > Duration::from_secs(10) {
+            if state.games.is_some() || start.elapsed() > Duration::from_secs(10) {
                 break state;
             }
             std::thread::sleep(Duration::from_millis(5));
         };
         assert_eq!(state.error.as_deref(), Some("Сначала войдите в Twitch"));
+        assert_eq!(state.games, Some(Err("Сначала войдите в Twitch".into())));
         assert!(!state.busy && !state.running && !state.can_restore);
         drop(engine);
         // The worker may hold its lock file a moment longer, so this is best effort.

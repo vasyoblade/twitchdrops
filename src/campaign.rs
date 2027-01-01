@@ -285,7 +285,7 @@ impl Day {
     }
 }
 
-fn within(item: &Value, at: DateTime<Utc>) -> bool {
+pub(crate) fn within(item: &Value, at: DateTime<Utc>) -> bool {
     let time = |field: &str| item[field].as_str()?.parse::<DateTime<Utc>>().ok();
     (item["startAt"].is_null() || time("startAt").is_some_and(|start| start <= at))
         && (item["endAt"].is_null() || time("endAt").is_some_and(|end| at < end))

@@ -1,13 +1,16 @@
 //! Twitch's persisted query identifiers are versioned by Twitch and can change.
 //! Source for operation names and identifiers: TwitchDropsMiner/constants.py.
-use anyhow::{Context, Result, ensure};
+use std::collections::BTreeMap;
 
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, Utc};
 use serde_json::{Value, json};
 
 use crate::{
     api::Api,
-    campaign::{Campaign, normalize},
+    campaign::{Campaign, normalize, within},
     playlist::Playlist,
+    search::Game,
 };
 
 type Operation = (&'static str, &'static str);
@@ -115,6 +118,80 @@ fn dashboard_rows(data: &Value) -> Result<Option<&[Value]>> {
         Some(Value::Null) => Ok(None),
         _ => anyhow::bail!("Не удалось прочитать формат каталога кампаний Twitch"),
     }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DropGame {
+    pub game: Game,
+    pub ends: Option<DateTime<Utc>>,
+}
+
+fn campaign_game(item: &Value) -> Option<Game> {
+    // Some inventory rows have only the Twitch game name and ID.
+    let slug = if item["slug"].is_null() {
+        let name = item["name"]
+            .as_str()
+            .filter(|name| !name.trim().is_empty())
+            .or_else(|| item["displayName"].as_str())?;
+        normalize(name)
+    } else {
+        item["slug"].as_str()?.to_ascii_lowercase()
+    };
+    let mut game = Game::from_twitch(item, &slug)?;
+    if game.cover_url.is_none() {
+        let id = &item["id"];
+        if let Some(id) = id.as_u64().or_else(|| id.as_str()?.parse::<u64>().ok())
+            && id > 0
+        {
+            game.cover_url = Some(format!(
+                "https://static-cdn.jtvnw.net/ttv-boxart/{id}_IGDB-188x250.jpg"
+            ));
+        }
+    }
+    Some(game)
+}
+
+fn active_games(rows: &[Value], in_progress: bool, now: DateTime<Utc>) -> Vec<DropGame> {
+    let mut games = BTreeMap::<String, DropGame>::new();
+    for row in rows {
+        // Only the inventory's in-progress list can omit the status.
+        let active = row["status"] == "ACTIVE" || (in_progress && row["status"].is_null());
+        if !active || !within(row, now) {
+            continue;
+        }
+        let Some(game) = campaign_game(&row["game"]) else {
+            continue;
+        };
+        let ends = row["endAt"].as_str().and_then(|s| s.parse().ok());
+        if let Some(entry) = games.get_mut(&game.slug) {
+            // We only know the last end date when every active campaign has one.
+            entry.ends = entry.ends.zip(ends).map(|(a, b)| a.max(b));
+            if entry.game.cover_url.is_none() {
+                entry.game.cover_url = game.cover_url;
+            }
+        } else {
+            games.insert(game.slug.clone(), DropGame { game, ends });
+        }
+    }
+    let mut games: Vec<_> = games.into_values().collect();
+    games.sort_by_cached_key(|entry| entry.game.name.to_lowercase());
+    games
+}
+
+fn games_from_catalogue(
+    dashboard: Result<Value>,
+    inventory: impl FnOnce() -> Result<Value>,
+) -> Result<(Vec<DropGame>, bool)> {
+    if let Ok(data) = dashboard
+        && let Ok(Some(rows)) = dashboard_rows(&data)
+    {
+        return Ok((active_games(rows, false, Utc::now()), false));
+    }
+    let data = inventory()?;
+    let rows = data["currentUser"]["inventory"]["dropCampaignsInProgress"]
+        .as_array()
+        .context("Twitch не вернул список кампаний в инвентаре")?;
+    Ok((active_games(rows, true, Utc::now()), true))
 }
 
 fn has_drops(item: &Value) -> bool {
@@ -269,8 +346,27 @@ impl Api {
         Ok(data)
     }
 
+    fn dashboard(&mut self) -> Result<Value> {
+        self.gql(DASHBOARD, json!({"fetchRewardCampaigns":false}))
+    }
+
+    pub fn drop_games(&mut self, cancelled: impl Fn() -> bool) -> Result<(Vec<DropGame>, bool)> {
+        let check = || {
+            ensure!(!cancelled(), "Загрузка списка игр остановлена");
+            Ok(())
+        };
+        ensure!(self.account.is_some(), "Сначала войдите в Twitch");
+        check()?;
+        self.validate()?;
+        check()?;
+        games_from_catalogue(self.dashboard(), || {
+            check()?;
+            self.inventory()
+        })
+    }
+
     pub fn discover(&mut self, slug: &str, previous: &[Value]) -> Result<Option<Vec<Value>>> {
-        let data = self.gql(DASHBOARD, json!({"fetchRewardCampaigns":false}))?;
+        let data = self.dashboard()?;
         let Some(list) = dashboard_rows(&data)? else {
             return Ok(None);
         };
@@ -318,6 +414,63 @@ mod tests {
 
     fn summary(id: &str, status: &str) -> Value {
         json!({"id":id, "name":id, "game":{"name":"Rust"}, "status":status})
+    }
+
+    #[test]
+    fn game_catalogue_groups_only_open_campaigns_and_keeps_the_last_end() {
+        let now = "2026-01-01T00:00:00Z";
+        let url = "https://static-cdn.jtvnw.net/ttv-boxart/263490_IGDB-54x72.jpg";
+        let rows = [
+            json!({"status":"ACTIVE", "game":{"name":"Rust","slug":"RUST"},
+                   "startAt":now, "endAt":"2026-01-02T00:00:00Z"}),
+            json!({"status":"ACTIVE", "game":{"name":"Rust","boxArtURL":url},
+                   "endAt":"2026-01-03T00:00:00Z"}),
+            json!({"status":"ACTIVE", "game":{"id":"570", "name":"Dota 2", "displayName":"Dota"}}),
+            json!({"status":"ACTIVE", "game":{"slug":"dota-2","name":"Dota"},
+                   "endAt":"2026-01-02T00:00:00Z"}),
+            json!({"status":"ACTIVE","game":{"name":"Closed"},"endAt":now}),
+            json!({"status":"ACTIVE","game":{"name":"Later"},"startAt":"2026-01-01T00:00:01Z"}),
+            json!({"status":"ACTIVE","game":{"name":"Invalid"},"endAt":"bad"}),
+            json!({"status":"ACTIVE","game":{"name":"Bad slug","slug":"../login"}}),
+            json!({"status":"EXPIRED","game":{"name":"Past"}}),
+            json!({"status":"UPCOMING","game":{"name":"Future"}}),
+            json!({"game":{"name":"Unknown"}}),
+        ];
+        let games = active_games(&rows, false, now.parse().unwrap());
+        assert_eq!(games.len(), 2);
+        assert_eq!(games[0].game.name, "Dota");
+        assert_eq!(games[0].game.slug, "dota-2");
+        assert_eq!(games[0].ends, None);
+        assert_eq!(
+            games[0].game.cover_url.as_deref(),
+            Some("https://static-cdn.jtvnw.net/ttv-boxart/570_IGDB-188x250.jpg")
+        );
+        assert_eq!(games[1].game.slug, "rust");
+        assert_eq!(games[1].game.cover_url.as_deref(), Some(url));
+        assert_eq!(games[1].ends, Some("2026-01-03T00:00:00Z".parse().unwrap()));
+    }
+
+    #[test]
+    fn game_catalogue_falls_back_to_inventory_only_when_unavailable() {
+        let dashboard = json!({"currentUser":{"dropCampaigns":[]}});
+        let (games, limited) = games_from_catalogue(Ok(dashboard), || unreachable!()).unwrap();
+        assert!(games.is_empty() && !limited);
+
+        let tv = json!({"currentUser":{"dropCampaigns":null}});
+        let data = json!({"currentUser":{"inventory":{"dropCampaignsInProgress":[
+            {"game":{"displayName":"Test Game", "id":"../bad",
+                     "boxArtURL":"https://static-cdn.jtvnw.net/ttv-boxart/../other.jpg"}},
+            {"game":{"name":"Expired"}, "status":"EXPIRED"},
+            {"game":{"name":"Past"}, "endAt":"2000-01-01T00:00:00Z"}
+        ]}}});
+        for dashboard in [Ok(tv), Err(anyhow::anyhow!("unavailable"))] {
+            let (games, limited) = games_from_catalogue(dashboard, || Ok(data.clone())).unwrap();
+            assert!(limited);
+            assert_eq!(games.len(), 1);
+            assert_eq!(games[0].game.slug, "test-game");
+            assert_eq!(games[0].game.cover_url, None);
+        }
+        assert!(games_from_catalogue(Ok(Value::Null), || Ok(Value::Null)).is_err());
     }
 
     #[test]

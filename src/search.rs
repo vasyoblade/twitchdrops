@@ -12,6 +12,38 @@ pub struct Game {
     pub cover_url: Option<String>,
 }
 
+impl Game {
+    pub(crate) fn from_twitch(item: &Value, slug: &str) -> Option<Self> {
+        let name = ["displayName", "name"]
+            .into_iter()
+            .filter_map(|k| item[k].as_str().map(str::trim))
+            .find(|s| !s.is_empty() && s.len() <= 200 && !s.contains(char::is_control))?;
+        if slug.len() > 160
+            || !slug.bytes().any(|b| b.is_ascii_alphanumeric())
+            || !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return None;
+        }
+        let cover_url = item["boxArtURL"]
+            .as_str()
+            .filter(|s| {
+                s.len() <= 4096
+                    && s.strip_prefix("https://static-cdn.jtvnw.net/ttv-boxart/")
+                        .is_some_and(|file| {
+                            !file.contains(['/', '\\', '?', '#'])
+                                && !file.contains(char::is_control)
+                                && (file.ends_with(".jpg") || file.ends_with(".png"))
+                        })
+            })
+            .map(str::to_owned);
+        Some(Self {
+            name: name.into(),
+            slug: slug.into(),
+            cover_url,
+        })
+    }
+}
+
 #[derive(Clone)]
 pub struct Search {
     pub http: Client,
@@ -74,39 +106,19 @@ fn parse(data: &Value, text: &str) -> Result<Vec<Game>> {
         .context("Нет списка категорий Twitch")?;
     let mut games: Vec<Game> = Vec::new();
     for item in suggestions.chain(edges.iter().map(|v| &v["item"])) {
-        let Some(name) = ["displayName", "name"]
-            .into_iter()
-            .filter_map(|k| item[k].as_str().map(str::trim))
-            .find(|s| !s.is_empty() && s.len() <= 200 && !s.contains(char::is_control))
+        let Some(game) = item["slug"]
+            .as_str()
+            .and_then(|slug| Game::from_twitch(item, slug))
         else {
             continue;
         };
-        let Some(slug) = item["slug"].as_str() else {
-            continue;
-        };
-        if slug.is_empty()
-            || slug.len() > 160
-            || !slug.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        {
-            continue;
-        }
-        let cover_url = item["boxArtURL"]
-            .as_str()
-            .filter(|s| {
-                s.starts_with("https://static-cdn.jtvnw.net/ttv-boxart/") && s.len() <= 4096
-            })
-            .map(str::to_owned);
-        if let Some(existing) = games.iter_mut().find(|g| g.slug == slug) {
+        if let Some(existing) = games.iter_mut().find(|g| g.slug == game.slug) {
             if existing.cover_url.is_none() {
-                existing.cover_url = cover_url;
+                existing.cover_url = game.cover_url;
             }
             continue;
         }
-        games.push(Game {
-            name: name.into(),
-            slug: slug.into(),
-            cover_url,
-        });
+        games.push(game);
     }
     let key = text.trim().to_lowercase();
     games.sort_by_key(|g| {

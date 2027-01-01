@@ -18,7 +18,7 @@ fn row<R>(
     name: &str,
     (caption, color): (&str, Color32),
     width: f32,
-    control: impl FnOnce(&mut Ui) -> R,
+    control: impl FnOnce(&mut Ui, Rect) -> R,
 ) -> R {
     const LEFT: f32 = 48.;
     const RIGHT: f32 = 16.;
@@ -43,7 +43,7 @@ fn row<R>(
         pos2(rect.right() - RIGHT - width, rect.top()),
         pos2(rect.right() - RIGHT, rect.bottom()),
     );
-    widgets::inside(ui, spot, widgets::from_right(), control)
+    widgets::inside(ui, spot, widgets::from_right(), |ui| control(ui, rect))
 }
 
 fn group<R>(ui: &mut Ui, name: &str, add: impl FnOnce(&mut Ui) -> R) -> R {
@@ -76,6 +76,7 @@ impl View {
         ui.add_space(8.);
         ui.label(title("Настройки", 26., WHITE));
         group(ui, "Фарм", |ui| {
+            let name = "Автосбор наград";
             let caption = if self.save_failed {
                 (NOT_SAVED, CORAL)
             } else {
@@ -84,16 +85,15 @@ impl View {
                     MUTED,
                 )
             };
-            let name = "Автосбор наград";
-            row(ui, Icon::Sparkles, name, caption, 36., |ui| {
-                widgets::switch(ui, &mut self.claim, name)
+            row(ui, Icon::Sparkles, name, caption, 36., |ui, rect| {
+                widgets::switch(ui, rect, &mut self.claim, name)
             });
             #[cfg(target_os = "macos")]
             {
                 rule(ui);
                 let name = "Не давать Mac уснуть";
-                row(ui, Icon::Moon, name, self.sleep(state), 36., |ui| {
-                    widgets::switch(ui, &mut self.keep_awake, name)
+                row(ui, Icon::Moon, name, self.sleep(state), 36., |ui, rect| {
+                    widgets::switch(ui, rect, &mut self.keep_awake, name)
                 });
             }
         });
@@ -106,7 +106,7 @@ impl View {
             } else {
                 ("Twitch", !state.busy && !state.claiming)
             };
-            row(ui, Icon::User, name, (caption, MUTED), 96., |ui| {
+            row(ui, Icon::User, name, (caption, MUTED), 96., |ui, _| {
                 ui.add_enabled_ui(enabled, |ui| {
                     if widgets::button(ui, Tone::Danger, None, "Выйти", vec2(0., BUTTON)).clicked()
                     {
@@ -121,9 +121,16 @@ impl View {
             #[cfg(any(target_os = "macos", windows))]
             {
                 let caption = self.updater.caption();
-                row(ui, Icon::Download, &name, (&caption, MUTED), 190., |ui| {
-                    self.updater.control(ui, BUTTON);
-                });
+                row(
+                    ui,
+                    Icon::Download,
+                    &name,
+                    (&caption, MUTED),
+                    190.,
+                    |ui, _| {
+                        self.updater.control(ui, BUTTON);
+                    },
+                );
             }
             #[cfg(not(any(target_os = "macos", windows)))]
             row(
@@ -132,22 +139,29 @@ impl View {
                 &name,
                 ("Twitch Drops без видео", MUTED),
                 0.,
-                |_| (),
+                |_, _| (),
             );
             rule(ui);
             let id = ui.id().with("license");
             let mut open = ui.data(|d| d.get_temp(id)).unwrap_or(false);
             let caption = ("Открытая лицензия SIL OFL 1.1 · rsms.me/inter", MUTED);
-            row(ui, Icon::Font, "Шрифт Inter", caption, 120., |ui| {
-                let label = if open {
-                    "Скрыть"
-                } else {
-                    "Лицензия"
-                };
-                if widgets::button(ui, Tone::Quiet, None, label, vec2(0., BUTTON)).clicked() {
-                    open = !open;
-                }
-            });
+            row(
+                ui,
+                Icon::Font,
+                "Шрифт Inter",
+                caption,
+                120.,
+                |ui, _| {
+                    let label = if open {
+                        "Скрыть"
+                    } else {
+                        "Лицензия"
+                    };
+                    if widgets::button(ui, Tone::Quiet, None, label, vec2(0., BUTTON)).clicked() {
+                        open = !open;
+                    }
+                },
+            );
             ui.data_mut(|d| d.insert_temp(id, open));
             if open {
                 rule(ui);
@@ -163,7 +177,7 @@ impl View {
     }
 
     #[cfg(target_os = "macos")]
-    fn sleep(&self, state: &Snapshot) -> (&'static str, Color32) {
+    pub(super) fn sleep(&self, state: &Snapshot) -> (&'static str, Color32) {
         use crate::power::Status;
         match state.sleep {
             _ if self.sleep_save_failed => (NOT_SAVED, CORAL),
@@ -174,6 +188,9 @@ impl View {
                 ("Mac работает от батареи, поэтому может уснуть", MUTED)
             }
             Status::Error if self.keep_awake => ("macOS не дала отключить сон", CORAL),
+            _ if self.page == super::Page::New => {
+                ("Только при питании от сети и открытой крышке", MUTED)
+            }
             _ => (
                 "Во время фарма и только от сети. Крышку MacBook оставьте открытой",
                 MUTED,

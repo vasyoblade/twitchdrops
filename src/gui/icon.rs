@@ -9,6 +9,7 @@ use eframe::egui::{
 pub(super) enum Icon {
     Plus,
     Search,
+    Gamepad,
     Sidebar,
     Sliders,
     Calendar,
@@ -66,6 +67,17 @@ impl Icon {
             Self::Search => {
                 p.circle_stroke(at(-1.5, -1.5), 7.5 * scale, stroke);
                 line(&[(4., 4.), (9.5, 9.5)]);
+            }
+            Self::Gamepad => {
+                for s in [-1., 1.] {
+                    curve([(0., -6.), (5. * s, -6.), (8. * s, -8.), (9. * s, -1.)]);
+                    curve([(9. * s, -1.), (12. * s, 9.), (9. * s, 10.), (4. * s, 4.)]);
+                }
+                line(&[(-4., 4.), (4., 4.)]);
+                line(&[(-6.5, -1.), (-2.5, -1.)]);
+                line(&[(-4.5, -3.), (-4.5, 1.)]);
+                p.circle_filled(at(3.5, 0.), scale, color);
+                p.circle_filled(at(6., -2.), scale, color);
             }
             Self::Sidebar => {
                 outline((-10.5, -8.5), (10.5, 8.5), 4.);
