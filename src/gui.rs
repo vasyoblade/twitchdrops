@@ -21,6 +21,7 @@ mod indicator;
 mod login;
 #[cfg(any(target_os = "macos", windows))]
 mod notifications;
+mod recovery;
 mod rewards;
 mod session;
 mod settings;
@@ -87,6 +88,7 @@ pub fn run(
             let path = category_path.with_file_name("interface.json");
             #[cfg(target_os = "macos")]
             let sleep_path = category_path.with_file_name("keep-awake.json");
+            let explicit_category = initial_category.is_some();
             let mut view = View {
                 category: CategoryField::restore(category_path, initial_category),
                 #[cfg(target_os = "macos")]
@@ -95,12 +97,16 @@ pub fn run(
             };
             view.restore(load(&path));
             view.claim |= auto_claim;
+            let saved = view.saved();
+            if explicit_category {
+                view.clear_session();
+            }
             Ok(Box::new(App {
                 #[cfg(any(target_os = "macos", windows))]
                 _indicator: indicator::attach(cc, &engine, view.notifications.enabled.clone()),
                 engine,
                 search,
-                saved: view.saved(),
+                saved,
                 view,
                 path,
                 #[cfg(target_os = "macos")]
@@ -124,6 +130,9 @@ struct Saved {
     #[cfg(any(target_os = "macos", windows))]
     notifications: bool,
     auto_claim: bool,
+    restore_session: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    session: Option<recovery::Session>,
     sidebar: bool,
     games: Vec<games::Entry>,
     channels: channels::Choices,
@@ -135,6 +144,8 @@ impl Default for Saved {
             #[cfg(any(target_os = "macos", windows))]
             notifications: false,
             auto_claim: false,
+            restore_session: true,
+            session: None,
             sidebar: true,
             games: Vec::new(),
             channels: channels::Choices::default(),
@@ -186,7 +197,11 @@ impl eframe::App for App {
         let claim = self.view.claim;
         #[cfg(target_os = "macos")]
         let awake = self.view.keep_awake;
-        let action = self.view.show(ctx, &snapshot);
+        let resume = self.view.resume_session(&snapshot);
+        let action = self.view.show(ctx, &snapshot).or(resume);
+        if let Some(command) = &action {
+            self.view.remember_command(command, &snapshot);
+        }
         #[cfg(target_os = "macos")]
         if awake != self.view.keep_awake {
             self.view.sleep_save_failed =
@@ -338,6 +353,9 @@ struct View {
     channels: channels::Channels,
     thumbnails: Thumbnails,
     claim: bool,
+    restore_session: bool,
+    session: Option<recovery::Session>,
+    resume_pending: bool,
     copied: Option<Instant>,
     /// Input that can't be started and the reason.
     problem: Option<(String, String)>,
@@ -373,6 +391,9 @@ impl View {
             channels: channels::Channels::default(),
             thumbnails: Thumbnails::default(),
             claim: false,
+            restore_session: true,
+            session: None,
+            resume_pending: false,
             copied: None,
             problem: None,
             engaged: false,
@@ -394,6 +415,9 @@ impl View {
         self.claim = saved.auto_claim;
         #[cfg(any(target_os = "macos", windows))]
         self.notifications.set(saved.notifications);
+        self.restore_session = saved.restore_session;
+        self.session = saved.session.filter(|_| self.restore_session);
+        self.resume_pending = self.session.is_some();
         self.sidebar = saved.sidebar;
         self.games = Games::restore(saved.games);
         self.channels.choices = saved.channels;
@@ -408,6 +432,8 @@ impl View {
             auto_claim: self.claim,
             #[cfg(any(target_os = "macos", windows))]
             notifications: self.notifications.is_enabled(),
+            restore_session: self.restore_session,
+            session: self.session.clone().filter(|_| self.restore_session),
             sidebar: self.sidebar,
             games: self.games.list.clone(),
             channels: self.channels.choices.clone(),
@@ -1142,6 +1168,130 @@ mod tests {
         // An emptied list stays empty, and fields added later get their defaults.
         view.restore(serde_json::from_str(r#"{"auto_claim":true,"games":[]}"#).ok());
         assert!(view.claim && view.sidebar && view.games.list.is_empty());
+    }
+
+    #[test]
+    fn recovery_waits_for_sign_in_and_starts_the_exact_session_once() {
+        let probe = Probe::new(780., 600.);
+        let mut first = view(&probe);
+        first.claim = true;
+        first.category.select(Game {
+            name: "Example".into(),
+            slug: "example--3".into(),
+            cover_url: None,
+        });
+        let start = first.start().unwrap();
+        first.remember_command(&start, &signed_in());
+        first.category.text = "Unrelated search".into();
+        let saved = serde_json::to_vec(&first.saved()).unwrap();
+
+        let mut reopened = view(&probe);
+        reopened.restore(serde_json::from_slice(&saved).ok());
+        let busy = Snapshot {
+            busy: true,
+            ..Default::default()
+        };
+        let offline = Snapshot {
+            can_restore: true,
+            error: Some("Offline".into()),
+            ..Default::default()
+        };
+        for state in [busy, offline] {
+            assert!(reopened.resume_session(&state).is_none());
+            assert_eq!(reopened.saved(), first.saved());
+        }
+        let action = reopened.resume_session(&signed_in());
+        assert!(
+            matches!(action, Some(Command::Start { category, claim: true })
+            if crate::twitch::category(&category).unwrap() == "example--3")
+        );
+        assert_eq!(reopened.active.as_deref(), Some("example--3"));
+        assert_eq!(reopened.page, Page::Session);
+        assert!(reopened.resume_session(&signed_in()).is_none());
+        // No channel is live while waiting for the next day.
+        assert!(reopened.resume_session(&running("example--3")).is_none());
+        assert_eq!(reopened.saved(), first.saved());
+    }
+
+    #[test]
+    fn recovery_ignores_stale_worker_frames_on_switch_stop_and_logout() {
+        let probe = Probe::new(780., 600.);
+        let mut first = view(&probe);
+        let old = running("rust");
+        for title in ["Rust", "Dota 2"] {
+            first.category.text = title.into();
+            let action = first.start().unwrap();
+            first.remember_command(&action, &old);
+        }
+        assert!(first.resume_session(&old).is_none());
+        let saved = first.saved();
+        let mut reopened = view(&probe);
+        reopened.restore(Some(saved.clone()));
+        assert!(
+            matches!(reopened.resume_session(&signed_in()), Some(Command::Start { category, .. })
+            if crate::twitch::category(&category).unwrap() == "dota-2")
+        );
+
+        for action in [Command::Stop, Command::Logout] {
+            reopened.restore(Some(saved.clone()));
+            reopened.remember_command(&action, &old);
+            assert!(reopened.resume_session(&old).is_none());
+            assert!(reopened.saved().session.is_none());
+            reopened.restore(Some(reopened.saved()));
+            assert!(reopened.resume_session(&signed_in()).is_none());
+        }
+        reopened.restore(Some(saved.clone()));
+        let other = Snapshot {
+            account: Some("other".into()),
+            ..Default::default()
+        };
+        assert!(reopened.resume_session(&other).is_none());
+        assert!(reopened.saved().session.is_none());
+        assert!(reopened.resume_session(&signed_in()).is_none());
+        reopened.restore(Some(saved));
+        reopened.clear_session(); // Explicit category from the command line.
+        assert!(reopened.resume_session(&signed_in()).is_none());
+    }
+
+    #[test]
+    fn recovery_setting_can_be_disabled_and_never_starts_a_legacy_search() {
+        let mut probe = Probe::new(780., 640.);
+        let mut first = view(&probe);
+        first.category.select(Game {
+            name: "Rust".into(),
+            slug: "rust".into(),
+            cover_url: None,
+        });
+        first.restore(None);
+        assert!(first.restore_session);
+        assert!(first.resume_session(&signed_in()).is_none());
+        let start = first.start().unwrap();
+        first.remember_command(&start, &signed_in());
+        first.page = Page::Settings;
+        assert!(
+            click(
+                &mut probe,
+                &mut first,
+                &running("rust"),
+                "Восстанавливать сессию"
+            )
+            .is_none()
+        );
+        let saved = first.saved();
+        assert!(!saved.restore_session && saved.session.is_none());
+        let mut reopened = view(&probe);
+        reopened.restore(Some(saved));
+        assert!(reopened.resume_session(&signed_in()).is_none());
+        assert!(
+            click(
+                &mut probe,
+                &mut first,
+                &running("rust"),
+                "Восстанавливать сессию"
+            )
+            .is_none()
+        );
+        assert!(first.saved().session.is_some());
     }
 
     #[test]

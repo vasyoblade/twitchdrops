@@ -96,6 +96,19 @@ impl View {
                     widgets::switch(ui, rect, &mut self.keep_awake, name)
                 });
             }
+            rule(ui);
+            let name = "Восстанавливать сессию";
+            let caption = if self.save_failed {
+                (NOT_SAVED, CORAL)
+            } else {
+                (
+                    "При запуске продолжать фарм или ожидание следующего дня",
+                    MUTED,
+                )
+            };
+            row(ui, Icon::Refresh, name, caption, 36., |ui, rect| {
+                widgets::switch(ui, rect, &mut self.restore_session, name)
+            });
         });
 
         let mut action = None;
