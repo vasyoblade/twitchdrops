@@ -20,6 +20,7 @@ use windows::Indicator;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Stage {
+    Idle,
     Watching(u64),
     Ready,
     Waiting,
@@ -88,6 +89,9 @@ type Latest = Arc<Mutex<Option<Item>>>;
 struct Display {
     native: Indicator,
     latest: Latest,
+    ctx: eframe::egui::Context,
+    hidden: bool,
+    quitting: bool,
 }
 
 // AppKit objects and the tray window stay on the application's event thread.
@@ -95,14 +99,83 @@ thread_local! {
     static DISPLAY: RefCell<Option<Display>> = const { RefCell::new(None) };
 }
 
+impl Display {
+    fn refresh(&mut self) -> bool {
+        let current = self.latest.lock().unwrap().clone();
+        let item = current.or_else(|| {
+            self.hidden.then(|| Item {
+                stage: Stage::Idle,
+                summary: "Нет активной сессии".into(),
+                context: "Drops".into(),
+            })
+        });
+        self.native.update(item.as_ref())
+    }
+}
+
+// AppKit and Explorer can call back into us while changing menu contents.
+// Use a short, non-recursive borrow, never a reference to the eframe app.
+fn with_display<R>(f: impl FnOnce(&mut Display) -> R) -> Option<R> {
+    DISPLAY.with(|slot| slot.try_borrow_mut().ok()?.as_mut().map(f))
+}
+
 fn refresh() {
-    DISPLAY.with(|slot| {
-        if let Ok(mut slot) = slot.try_borrow_mut()
-            && let Some(display) = slot.as_mut()
-        {
-            let item = display.latest.lock().unwrap().clone();
-            display.native.update(item.as_ref());
+    with_display(|display| {
+        if !display.refresh() && display.hidden {
+            // The shell may have been restarted. Never leave the user with
+            // a hidden window and no way to reach it.
+            display.hidden = false;
+            display
+                .ctx
+                .send_viewport_cmd(eframe::egui::ViewportCommand::Visible(true));
         }
+    });
+}
+
+fn reopened(quit: bool) {
+    with_display(|display| {
+        display.hidden = false;
+        display.quitting |= quit;
+        if quit {
+            display
+                .ctx
+                .send_viewport_cmd(eframe::egui::ViewportCommand::Close);
+        }
+        display.ctx.request_repaint();
+    });
+    refresh();
+}
+
+fn should_hide(closing: bool, to_tray: bool, background: bool, exiting: bool) -> bool {
+    !exiting && if closing { to_tray } else { background }
+}
+
+/// Cancel a real close request only after a working system icon exists.
+/// Autostart is a one-shot request and does not change the user's close policy.
+pub(super) fn handle_window(
+    ctx: &eframe::egui::Context,
+    to_tray: bool,
+    background: bool,
+    restarting: bool,
+) {
+    use eframe::egui::ViewportCommand;
+    let closing = ctx.input(|i| i.viewport().close_requested());
+    if !closing && !background {
+        return;
+    }
+    with_display(|display| {
+        if !should_hide(closing, to_tray, background, restarting || display.quitting) {
+            return;
+        }
+        display.hidden = true;
+        if !display.refresh() {
+            display.hidden = false;
+            return;
+        }
+        if closing {
+            ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Visible(false));
     });
 }
 
@@ -118,6 +191,9 @@ pub(super) fn attach(cc: &eframe::CreationContext<'_>, engine: &Engine) -> Regis
     DISPLAY.set(Some(Display {
         native,
         latest: latest.clone(),
+        ctx: cc.egui_ctx.clone(),
+        hidden: false,
+        quitting: false,
     }));
     engine.on_snapshot(move |state| {
         let item = Item::from_snapshot(state);
@@ -141,6 +217,16 @@ impl Drop for Registration {
 mod tests {
     use super::*;
     use crate::engine::Reward;
+
+    #[test]
+    fn background_start_is_independent_of_close_and_never_blocks_exit() {
+        assert!(should_hide(false, false, true, false));
+        assert!(should_hide(true, true, false, false));
+        assert!(!should_hide(true, false, true, false));
+        assert!(!should_hide(false, true, false, false));
+        assert!(!should_hide(true, true, false, true));
+        assert!(!should_hide(false, true, true, true));
+    }
 
     fn session() -> Snapshot {
         Snapshot {

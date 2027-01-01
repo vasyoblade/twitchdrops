@@ -1,4 +1,4 @@
-//! The menu bar item lives only for the duration of a session.
+//! The menu bar item stays accessible while the window is hidden.
 use eframe::CreationContext;
 use objc2::{
     DefinedClass, MainThreadMarker, MainThreadOnly, define_class, msg_send, rc::Retained,
@@ -23,22 +23,34 @@ define_class!(
         // SAFETY: Standard one-argument AppKit target/action signature.
         #[unsafe(method(showDrops:))]
         fn show_drops(&self, _sender: Option<&AnyObject>) {
-            let app = NSApplication::sharedApplication(self.mtm());
-            app.unhide(None);
-            if objc2::available!(macos = 14.0) {
-                app.activate();
-            }
-            if let Some(window) = self.ivars() {
-                if window.isMiniaturized() {
-                    window.deminiaturize(None);
-                }
-                window.makeKeyAndOrderFront(None);
-            }
+            self.reopen();
+            super::reopened(false);
+        }
+
+        #[unsafe(method(quitDrops:))]
+        fn quit_drops(&self, _sender: Option<&AnyObject>) {
+            // Restore first so winit processes the close even while occluded.
+            self.reopen();
+            super::reopened(true);
         }
     }
 );
 
 impl DropsStatusTarget {
+    fn reopen(&self) {
+        let app = NSApplication::sharedApplication(self.mtm());
+        app.unhide(None);
+        if objc2::available!(macos = 14.0) {
+            app.activate();
+        }
+        if let Some(window) = self.ivars() {
+            if window.isMiniaturized() {
+                window.deminiaturize(None);
+            }
+            window.makeKeyAndOrderFront(None);
+        }
+    }
+
     fn attach(&self) -> Retained<NSStatusItem> {
         let status =
             NSStatusBar::systemStatusBar().statusItemWithLength(NSVariableStatusItemLength);
@@ -91,6 +103,15 @@ impl DropsStatusTarget {
         }
         open.setEnabled(true);
         menu.addItem(&open);
+        let quit = NSMenuItem::new(main);
+        quit.setTitle(ns_string!("Завершить Drops"));
+        // SAFETY: The retained DropsStatusTarget implements quitDrops: above.
+        unsafe {
+            quit.setTarget(Some(self));
+            quit.setAction(Some(sel!(quitDrops:)));
+        }
+        quit.setEnabled(true);
+        menu.addItem(&quit);
         menu
     }
 }
@@ -113,15 +134,17 @@ impl Indicator {
         }
     }
 
-    pub(super) fn update(&mut self, item: Option<&Item>) {
+    pub(super) fn update(&mut self, item: Option<&Item>) -> bool {
         let Some(item) = item else {
             self.remove();
-            return;
+            return false;
         };
         let status = self.status.get_or_insert_with(|| self.target.attach());
         status.setMenu(Some(&self.target.menu(item)));
         if let Some(button) = status.button(self.target.mtm()) {
             let title = match item.stage {
+                Stage::Idle if button.image().is_some() => String::new(),
+                Stage::Idle => "Drops".into(),
                 Stage::Watching(left) => minutes(left),
                 Stage::Ready => "Готово".into(),
                 Stage::Waiting => "Ожидание".into(),
@@ -129,7 +152,9 @@ impl Indicator {
             };
             button.setTitle(&NSString::from_str(&title));
             button.setToolTip(Some(&NSString::from_str(&item.tooltip())));
+            return self.target.ivars().is_some();
         }
+        false
     }
 
     fn remove(&mut self) {
