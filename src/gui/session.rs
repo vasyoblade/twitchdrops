@@ -20,6 +20,8 @@ fn badge(state: &Snapshot) -> (&'static str, Color32) {
         ("Ошибка", CORAL)
     } else if !state.running {
         ("Остановлен", FAINT)
+    } else if state.channel.is_some() && state.stalled {
+        ("Нет прогресса", CORAL)
     } else if state.channel.is_some() {
         ("Идёт фарм", GREEN)
     } else if state.updated.is_none() {
@@ -256,7 +258,8 @@ impl View {
         );
         widgets::inside(ui, status, Layout::top_down(Align::Min), |ui| {
             ui.shrink_clip_rect(status.expand(1.));
-            ui.add(Label::new(text(&state.status, 13., MUTED)).wrap())
+            let color = if state.stalled { CORAL } else { MUTED };
+            ui.add(Label::new(text(&state.status, 13., color)).wrap())
                 .on_hover_text(&state.status);
         });
         let track = Rect::from_min_max(
