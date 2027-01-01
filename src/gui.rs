@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize};
 
 mod catalog;
 mod category;
+mod channels;
 mod games;
 mod icon;
 #[cfg(any(target_os = "macos", windows))]
@@ -121,6 +122,7 @@ struct Saved {
     auto_claim: bool,
     sidebar: bool,
     games: Vec<games::Entry>,
+    channels: channels::Choices,
 }
 
 impl Default for Saved {
@@ -129,6 +131,7 @@ impl Default for Saved {
             auto_claim: false,
             sidebar: true,
             games: Vec::new(),
+            channels: channels::Choices::default(),
         }
     }
 }
@@ -163,7 +166,7 @@ impl App {
             Command::Login | Command::Logout => self.view.thumbnails = Thumbnails::default(),
             _ => {}
         }
-        self.engine.send(command);
+        self.engine.send(self.view.channels.prepare(command));
     }
 }
 
@@ -325,6 +328,7 @@ struct View {
     category: CategoryField,
     catalog: catalog::Catalog,
     games: Games,
+    channels: channels::Channels,
     thumbnails: Thumbnails,
     claim: bool,
     copied: Option<Instant>,
@@ -357,6 +361,7 @@ impl View {
             category: CategoryField::default(),
             catalog: catalog::Catalog::default(),
             games: Games::default(),
+            channels: channels::Channels::default(),
             thumbnails: Thumbnails::default(),
             claim: false,
             copied: None,
@@ -378,6 +383,7 @@ impl View {
         self.claim = saved.auto_claim;
         self.sidebar = saved.sidebar;
         self.games = Games::restore(saved.games);
+        self.channels.choices = saved.channels;
         // Older versions remembered only the last game.
         if first && let Some(game) = self.category.selected() {
             self.games.add(game.clone());
@@ -389,6 +395,7 @@ impl View {
             auto_claim: self.claim,
             sidebar: self.sidebar,
             games: self.games.list.clone(),
+            channels: self.channels.choices.clone(),
         }
     }
 

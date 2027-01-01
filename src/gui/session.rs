@@ -46,7 +46,7 @@ pub(super) fn minutes(value: u64) -> String {
 }
 
 /// Digits in groups of three, as in 12 480.
-fn grouped(value: u64) -> String {
+pub(super) fn grouped(value: u64) -> String {
     let digits = value.to_string();
     let mut out = String::new();
     for (i, digit) in digits.chars().enumerate() {
@@ -116,6 +116,7 @@ impl View {
             ui.add_space(4.);
         }
         self.now(ui, state);
+        let channel_action = self.channels.show(ui.ctx(), state);
         let action = if state.updated.is_some() {
             self.checks(ui, state)
         } else {
@@ -128,7 +129,8 @@ impl View {
             Stroke::new(1.0_f32, TWITCH_LINE),
         );
         ui.add_space(18.);
-        rewards::show(ui, state, &mut self.thumbnails).or(action)
+        let rewards_action = rewards::show(ui, state, &mut self.thumbnails);
+        channel_action.or(action).or(rewards_action)
     }
 
     fn now(&mut self, ui: &mut Ui, state: &Snapshot) {
@@ -163,8 +165,21 @@ impl View {
             ui.painter()
                 .layout_no_wrap(grouped(state.viewers), FontId::proportional(13.), MUTED)
         });
-        let taken = viewers.as_ref().map_or(0., |v| v.size().x + 34.);
         let top = art.top() - 1.;
+        let toolbar = Rect::from_min_max(pos2(left, top - 2.), pos2(right, top + 28.));
+        let name_end = if state.slug.is_empty() {
+            right
+        } else {
+            widgets::inside(ui, toolbar, widgets::from_right(), |ui| {
+                self.channels.button(ui, state).left() - 14.
+            })
+        };
+        // On narrow windows keep room for the login and the channel selector.
+        let compact = name_end - left < 330.;
+        let taken = viewers
+            .as_ref()
+            .filter(|_| !compact)
+            .map_or(0., |v| v.size().x + 34.);
         let heading = state.channel.as_deref().unwrap_or(if !state.running {
             "Фарм остановлен"
         } else if state.updated.is_none() {
@@ -180,7 +195,7 @@ impl View {
             heading,
             heading_font(21.),
             WHITE,
-            right - left - taken - icon,
+            name_end - left - taken - icon,
         );
         let spot = Rect::from_min_size(pos2(left, top), heading.size() + vec2(icon, 0.));
         if let Some(login) = &state.channel {
@@ -202,8 +217,16 @@ impl View {
         }
         ui.painter().galley(spot.min, heading, WHITE);
         if let Some(viewers) = viewers {
-            let y = spot.center().y;
-            let at = pos2(right - viewers.size().x, y - viewers.size().y / 2.);
+            let (end, y) = if compact {
+                let badge =
+                    Rect::from_min_size(art.left_bottom() - vec2(0., 21.), vec2(art.width(), 21.));
+                ui.painter()
+                    .rect_filled(badge, 0, Color32::from_black_alpha(195));
+                (badge.right() - 5., badge.center().y)
+            } else {
+                (name_end, spot.center().y)
+            };
+            let at = pos2(end - viewers.size().x, y - viewers.size().y / 2.);
             Icon::Eye.paint(ui.painter(), pos2(at.x - 14., y), 16., CORAL);
             let hint = Rect::from_min_max(at - vec2(24., 0.), at + viewers.size());
             ui.painter().galley(at, viewers, MUTED);
