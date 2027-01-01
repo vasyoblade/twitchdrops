@@ -65,7 +65,7 @@ const CHANNELS: &str = r#"
 query ChannelNames($text: String!) {
     searchFor(userQuery: $text, platform: "web") {
         channels { edges { item { ... on User {
-            id login profileImageURL(width: 70)
+            id login displayName profileImageURL(width: 70)
             stream { viewersCount game { displayName } }
         } } } }
     }
@@ -183,7 +183,7 @@ mod tests {
 
     #[test]
     fn anonymous_channels_include_offline_logins_and_optional_profile_metadata() {
-        let user = json!({"id":"1", "login":"FoO", "profileImageURL":"https://static-cdn.jtvnw.net/avatar.png",
+        let user = json!({"id":"1", "login":"foo", "displayName":"FoO", "profileImageURL":"https://static-cdn.jtvnw.net/avatar.png",
             "stream":{"viewersCount":170, "game":{"displayName":"Rust"}}});
         let results = parse_channels(
             &json!({"searchFor":{"channels":{"edges":[
@@ -196,6 +196,7 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert!(results[0].live);
         assert_eq!(results[0].login, "foo");
+        assert_eq!(results[0].display_name.as_deref(), Some("FoO"));
         assert_eq!(results[0].viewers, 170);
         assert_eq!(results[0].game.as_deref(), Some("Rust"));
         assert_eq!(
@@ -261,6 +262,20 @@ mod tests {
             println!("{query} → {games:?}");
             assert!(games.iter().any(|game| game.slug == slug));
         }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "Проверка публичного поиска каналов и аватаров Twitch без входа"]
+    fn twitch_channel_search() -> Result<()> {
+        let api = crate::api::Api::new(&std::env::temp_dir(), crate::api::TV_CLIENT_ID.into())?;
+        let matches = api.search().channels("dundu")?;
+        assert!(matches.iter().any(|c| {
+            c.login.starts_with("dundu")
+                && c.avatar_url
+                    .as_deref()
+                    .is_some_and(|url| url.starts_with("https://static-cdn.jtvnw.net/"))
+        }));
         Ok(())
     }
 }

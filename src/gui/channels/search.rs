@@ -191,9 +191,12 @@ impl Lookup {
             .as_ref()
             .and_then(|r| r.as_deref().ok())
             .unwrap_or_default();
-        let mut items: Vec<_> = directory
+        // The search response includes the avatar and display name even
+        // when the game directory only returned a login.
+        let mut items: Vec<_> = self
+            .results
             .iter()
-            .chain(&self.results)
+            .chain(directory)
             .filter(|c| {
                 c.login.contains(&self.query)
                     && !state
@@ -348,7 +351,13 @@ fn row(
     } else {
         "Канал".into()
     };
-    let name = widgets::line(ui, &channel.login, heading_font(14.), WHITE, right - left);
+    let display = channel.display_name.as_deref().unwrap_or(&channel.login);
+    let detail = if display.eq_ignore_ascii_case(&channel.login) {
+        detail
+    } else {
+        format!("@{} · {detail}", channel.login)
+    };
+    let name = widgets::line(ui, display, heading_font(14.), WHITE, right - left);
     let status = widgets::line(ui, &detail, FontId::proportional(12.), MUTED, right - left);
     p.galley(pos2(left, rect.top() + 6.), name, WHITE);
     p.galley(pos2(left, rect.top() + 25.), status, MUTED);

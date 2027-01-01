@@ -81,6 +81,7 @@ pub fn category(input: &str) -> Result<String> {
 pub struct Channel {
     pub id: String,
     pub login: String,
+    pub display_name: Option<String>,
     pub avatar_url: Option<String>,
     pub live: bool,
     pub game: Option<String>,
@@ -104,6 +105,12 @@ pub(crate) fn channel_profile(user: &Value, stream: &Value) -> Option<Channel> {
     }
     Some(Channel {
         id: id.into(),
+        display_name: user["displayName"]
+            .as_str()
+            .filter(|name| {
+                !name.is_empty() && name.len() <= 100 && !name.contains(char::is_control)
+            })
+            .map(str::to_owned),
         login,
         avatar_url: user["profileImageURL"]
             .as_str()

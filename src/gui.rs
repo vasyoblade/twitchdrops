@@ -1299,6 +1299,34 @@ mod tests {
     }
 
     #[test]
+    fn restored_start_keeps_the_pool_and_desktop_preferences() {
+        let probe = Probe::new(780., 492.);
+        let mut first = view(&probe);
+        let previous: Saved = serde_json::from_value(serde_json::json!({
+            "auto_claim": true,
+            "channels": {"rust": {"mode":"Pool", "pool":"one, two", "manual":""}}
+        }))
+        .unwrap();
+        #[cfg(any(target_os = "macos", windows))]
+        assert!(!previous.notifications && !previous.close_to_tray);
+        first.restore(Some(previous));
+        first.category.select(Game {
+            name: "Rust".into(),
+            slug: "rust".into(),
+            cover_url: None,
+        });
+        let start = first.start().unwrap();
+        first.remember_command(&start, &signed_in());
+        let mut reopened = view(&probe);
+        reopened.restore(Some(first.saved()));
+        let resume = reopened.resume_session(&signed_in()).unwrap();
+        assert!(matches!(reopened.channels.prepare(resume),
+            Command::StartWithChannels { claim:true, choice:crate::engine::ChannelChoice::Pool(names), .. }
+            if names == ["one", "two"]));
+        assert!(reopened.resume_session(&signed_in()).is_none());
+    }
+
+    #[test]
     fn recovery_waits_for_sign_in_and_starts_the_exact_session_once() {
         let probe = Probe::new(780., 600.);
         let mut first = view(&probe);
